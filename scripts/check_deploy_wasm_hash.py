@@ -21,6 +21,8 @@ import sys
 from pathlib import Path
 
 
+import utils.transport
+import utils.session
 def sha256_of(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
