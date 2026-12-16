@@ -660,6 +660,10 @@ impl ProjectRegistry {
     /// archived in between: paging through `offset = 0, limit, 2*limit, ...`
     /// visits every non-archived project exactly once, in the same order
     /// `get_all_projects` would return them.
+    ///
+    /// An offset that equals or exceeds the project counter returns an empty
+    /// vector. `u32::MAX` is safe: internal arithmetic uses `saturating_add`
+    /// to avoid overflow (#1113).
     pub fn get_projects_page(env: Env, offset: u32, limit: u32) -> Vec<(u32, ProjectData)> {
         require_current_state(&env);
         const MAX_PAGE_SIZE: u32 = 50;
