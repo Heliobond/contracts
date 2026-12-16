@@ -131,6 +131,61 @@ fn test_update_impact_score() {
     assert_eq!(project.green_impact, 90);
 }
 
+// ── Issue #1115: update_impact_scores_batch must reject duplicate project IDs ──
+
+#[test]
+fn test_update_impact_scores_batch_duplicate_project_id_reverts() {
+    let (env, admin, whitelister, client) = setup();
+    let creator = Address::generate(&env);
+    client.set_whitelist(&creator, &true, &0u64);
+    let id = client.create_project(
+        &creator,
+        &String::from_str(&env, "ipfs://QmDuplicate"),
+        &0u64,
+        &test_metadata_hash(&env),
+    );
+
+    // Both entries share the same project_id — the batch should be rejected
+    // with DuplicateBatchUpdate before any score is written (#1115).
+    let _ = (admin, whitelister); // consumed by setup, not needed here
+    let updates = soroban_sdk::vec![&env, (id, 80u32, 90u32), (id, 70u32, 60u32)];
+    let result = client.try_update_impact_scores_batch(&updates);
+
+    assert!(
+        result.is_err(),
+        "update_impact_scores_batch() should revert when two entries share a project_id"
+    );
+}
+
+#[test]
+fn test_update_impact_scores_batch_non_adjacent_duplicate_reverts() {
+    let (env, _admin, _whitelister, client) = setup();
+    let creator = Address::generate(&env);
+    client.set_whitelist(&creator, &true, &0u64);
+    let id_a = client.create_project(
+        &creator,
+        &String::from_str(&env, "ipfs://QmNonAdjA"),
+        &0u64,
+        &test_metadata_hash(&env),
+    );
+    let id_b = client.create_project(
+        &creator,
+        &String::from_str(&env, "ipfs://QmNonAdjB"),
+        &0u64,
+        &test_metadata_hash(&env),
+    );
+
+    // id_a appears at positions 0 and 2 (non-adjacent) — the O(n²) scan must
+    // still catch this and revert with DuplicateBatchUpdate (#1115).
+    let updates = soroban_sdk::vec![&env, (id_a, 80u32, 90u32), (id_b, 50u32, 60u32), (id_a, 70u32, 80u32)];
+    let result = client.try_update_impact_scores_batch(&updates);
+
+    assert!(
+        result.is_err(),
+        "update_impact_scores_batch() should revert on non-adjacent duplicate project_id"
+    );
+}
+
 // ── Issue #445: update_impact_scores_batch must reject an empty batch ──────────
 
 #[test]
