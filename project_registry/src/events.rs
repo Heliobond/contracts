@@ -409,4 +409,13 @@ pub struct AcceptedCollateralSet {
 
 pub fn accepted_collateral_set(env: &Env, token: &Address, accepted: bool) {
     AcceptedCollateralSet { token: token.clone(), accepted }.publish(env);
+/// Emitted when the admin sets or clears the Oracle address (#748 / #944).
+#[contractevent]
+pub struct OracleSet {
+    /// The new oracle address, or `None` when the oracle is cleared.
+    pub oracle: Option<Address>,
+}
+
+pub fn oracle_set(env: &Env, oracle: &Option<Address>) {
+    OracleSet { oracle: oracle.clone() }.publish(env);
 }
