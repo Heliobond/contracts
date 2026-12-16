@@ -146,9 +146,44 @@ pub trait WormholeCore {
     fn publish_message(env: Env, consistency_level: u32, payload: Bytes) -> u64;
 }
 
-/// Interface for flash loan receiver contracts.
+/// Interface that a borrower contract must implement to receive a flash loan.
+///
+/// When a flash loan is initiated via the vault's `flash_loan` entry point, the
+/// vault transfers `amount` tokens to the receiver, then immediately invokes
+/// `flash_loan_callback` on it.  The receiver is expected to use the borrowed
+/// funds within that same transaction and return them together with the fee
+/// before the callback returns.
+///
+/// # Callback contract
+///
+/// 1. The vault calls `flash_loan_callback` with the borrowed `amount`, the
+///    `fee` that must be repaid on top, and the opaque `data` blob that the
+///    original caller supplied to `flash_loan`.
+/// 2. Inside the callback the receiver **must** approve and transfer
+///    `amount + fee` tokens back to `vault` before returning.
+/// 3. Return `true` to signal successful repayment.  Return `false` (or allow
+///    the call to trap/panic) to signal failure — the vault will treat a `false`
+///    return as an error and revert the entire transaction, so no tokens are
+///    lost.
+///
+/// # Arguments
+///
+/// * `initiator` – the address that originally called `flash_loan`; useful for
+///   access-control checks inside the receiver.
+/// * `vault`     – the vault contract address; the receiver must send
+///   `amount + fee` back to this address.
+/// * `amount`    – the number of tokens borrowed (excluding the fee).
+/// * `fee`       – the fee charged by the vault; the total repayment is
+///   `amount + fee`.
+/// * `data`      – arbitrary caller-supplied bytes forwarded unchanged from the
+///   original `flash_loan` call; can be used to pass context to the receiver.
 #[soroban_sdk::contractclient(name = "FlashLoanReceiverClient")]
 pub trait FlashLoanReceiver {
+    /// Execute the receiver's logic with the borrowed funds and repay the loan.
+    ///
+    /// Returns `true` on success (repayment transferred).  Any return value
+    /// other than `true`, or a panic/trap, causes the vault to abort the
+    /// flash-loan transaction.
     fn flash_loan_callback(
         env: Env,
         initiator: Address,
