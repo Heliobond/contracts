@@ -253,6 +253,19 @@ Compliance/reporting types: `ComplianceEventData`, `ReportingSnapshotData`,
 | `unpause_deposits()` | owner | `none` |
 | `unpause_withdrawals()` | owner | `none` |
 
+## Protocol Constants
+
+These values are defined in `investment_vault/src/lib.rs` and enforced at runtime.
+The CI job `constants-drift` extracts them from source and verifies they match this table (#1128).
+
+<!-- CONSTANTS_TABLE_BEGIN -->
+| Constant | Value | Description |
+|---|---|---|
+| `MAX_DEPOSIT` | `10000000000000000` | Maximum single USDC deposit (1 billion USDC × 10⁷ decimals) |
+| `MIN_DEPOSIT` | `1000000000` | Minimum USDC deposit (100 USDC × 10⁷ decimals) |
+| `MAX_HBS_SUPPLY` | `100000000000000000` | Hard cap on total HBS share supply (10 billion × 10⁷ decimals) |
+<!-- CONSTANTS_TABLE_END -->
+
 ## Batch Operation Limits
 
 Batch calls execute each item sequentially and consume the sum of their storage,

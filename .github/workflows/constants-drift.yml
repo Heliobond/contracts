@@ -1,0 +1,25 @@
+name: Constants Drift Check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "investment_vault/src/lib.rs"
+      - "INTERFACE.md"
+      - "scripts/check_constants.py"
+  pull_request:
+    branches: [main]
+    paths:
+      - "investment_vault/src/lib.rs"
+      - "INTERFACE.md"
+      - "scripts/check_constants.py"
+
+jobs:
+  constants-drift:
+    name: Verify lib.rs constants match INTERFACE.md
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check constants for drift (#1128)
+        run: python3 scripts/check_constants.py
