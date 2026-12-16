@@ -397,3 +397,16 @@ pub fn ownership_transferred(env: &Env, old_owner: &Address, new_owner: &Address
     }
     .publish(env);
 }
+
+/// Emitted when `set_accepted_collateral` adds or removes a token from the
+/// collateral allowlist (#1126). `accepted = true` means the token was added;
+/// `false` means it was removed (new deposits for it are blocked).
+#[contractevent]
+pub struct AcceptedCollateralSet {
+    pub token: Address,
+    pub accepted: bool,
+}
+
+pub fn accepted_collateral_set(env: &Env, token: &Address, accepted: bool) {
+    AcceptedCollateralSet { token: token.clone(), accepted }.publish(env);
+}
