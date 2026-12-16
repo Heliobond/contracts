@@ -964,12 +964,13 @@ impl ProjectRegistry {
         if accepted {
             env.storage()
                 .persistent()
-                .set(&DataKey::AcceptedCollateral(token), &true);
+                .set(&DataKey::AcceptedCollateral(token.clone()), &true);
         } else {
             env.storage()
                 .persistent()
-                .remove(&DataKey::AcceptedCollateral(token));
+                .remove(&DataKey::AcceptedCollateral(token.clone()));
         }
+        events::accepted_collateral_set(&env, &token, accepted);
     }
 
     /// Return true when `token` may be used for new collateral deposits (#603).
