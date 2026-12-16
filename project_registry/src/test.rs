@@ -487,6 +487,63 @@ fn test_get_projects_page_offset_beyond_counter_returns_empty() {
 }
 
 #[test]
+fn test_get_projects_page_offset_u32_max_does_not_overflow() {
+    // saturating_add in get_projects_page must keep start/end arithmetic
+    // within u32 bounds; u32::MAX offset should return empty rather than panic.
+    let (env, _admin, _whitelister, client) = setup();
+    let creator = Address::generate(&env);
+    client.set_whitelist(&creator, &true, &0u64);
+    client.create_project(
+        &creator,
+        &String::from_str(&env, "ipfs://Qm1"),
+        &0u64,
+        &test_metadata_hash(&env),
+    );
+
+    let page = client.get_projects_page(&u32::MAX, &10u32);
+    assert_eq!(page.len(), 0, "u32::MAX offset must return empty without overflow");
+}
+
+#[test]
+fn test_get_projects_page_offset_beyond_counter_all_archived_returns_empty() {
+    // All existing projects are archived. An offset beyond the counter should
+    // still return empty (the range is empty before any archived-filter check).
+    let (env, _admin, _whitelister, client) = setup();
+    let creator = Address::generate(&env);
+    client.set_whitelist(&creator, &true, &0u64);
+    for i in 1..=3u32 {
+        client.create_project(
+            &creator,
+            &String::from_str(&env, &std::format!("ipfs://Qm{i}")),
+            &0u64,
+            &test_metadata_hash(&env),
+        );
+        client.archive_project(&i);
+    }
+
+    // offset 3 equals the counter — no ID 4 exists yet.
+    let page = client.get_projects_page(&3u32, &10u32);
+    assert_eq!(page.len(), 0);
+
+    // offset far beyond.
+    let far_page = client.get_projects_page(&999u32, &10u32);
+    assert_eq!(far_page.len(), 0);
+}
+
+#[test]
+fn test_get_projects_page_empty_registry_any_offset_returns_empty() {
+    // With zero projects ever created, any offset/limit combination must
+    // return an empty page (counter defaults to 0, so the loop range is empty).
+    let (env, _admin, _whitelister, client) = setup();
+
+    let page_zero = client.get_projects_page(&0u32, &10u32);
+    assert_eq!(page_zero.len(), 0, "empty registry, offset 0");
+
+    let page_far = client.get_projects_page(&100u32, &10u32);
+    assert_eq!(page_far.len(), 0, "empty registry, offset 100");
+}
+
+#[test]
 #[should_panic]
 fn test_update_impact_score_nonexistent_project_panics() {
     let (_env, _admin, _whitelister, client) = setup();
