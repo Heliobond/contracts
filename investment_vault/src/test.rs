@@ -5562,3 +5562,61 @@ fn owner_can_supply_yield_from_their_own_usdc() {
     s.vault_client.receive_yield(&s.admin, &10_0000000);
     assert!(s.vault_client.claimable_yield(&investor) > 0);
 }
+
+#[test]
+fn test_batch_fund_projects_at_max_size_succeeds() {
+    // Boundary: exactly MAX_BATCH_FUND_SIZE (20) entries must succeed.
+    let s = setup();
+    let investor = Address::generate(&s.env);
+    // Deposit enough to cover 20 × 1_0000000 = 20_0000000 stroop
+    mint_usdc(&s.env, &s.usdc_sac, &investor, 500_0000000i128);
+    s.vault_client
+        .deposit(&investor, &500_0000000i128, &0i128, &u64::MAX);
+
+    let registry_client = registry_contract::Client::new(&s.env, &s.registry);
+    let mut fundings: soroban_sdk::Vec<(u32, i128)> = soroban_sdk::Vec::new(&s.env);
+    for _ in 0..20 {
+        let creator = Address::generate(&s.env);
+        registry_client.set_whitelist(&creator, &true, &0u64);
+        let id = registry_client.create_project(
+            &creator,
+            &String::from_str(&s.env, "ipfs://QmBatchBoundary"),
+            &0u64,
+            &test_metadata_hash(&s.env),
+        );
+        fundings.push_back((id, 1_0000000i128));
+    }
+
+    // 20 entries — must not panic
+    s.vault_client
+        .batch_fund_projects(&fundings, &soroban_sdk::Vec::new(&s.env));
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #48)")]
+fn test_batch_fund_projects_over_max_size_panics() {
+    // Boundary: MAX_BATCH_FUND_SIZE + 1 (21) entries must panic with BatchTooLarge (#48).
+    let s = setup();
+    let investor = Address::generate(&s.env);
+    mint_usdc(&s.env, &s.usdc_sac, &investor, 500_0000000i128);
+    s.vault_client
+        .deposit(&investor, &500_0000000i128, &0i128, &u64::MAX);
+
+    let registry_client = registry_contract::Client::new(&s.env, &s.registry);
+    let mut fundings: soroban_sdk::Vec<(u32, i128)> = soroban_sdk::Vec::new(&s.env);
+    for _ in 0..21 {
+        let creator = Address::generate(&s.env);
+        registry_client.set_whitelist(&creator, &true, &0u64);
+        let id = registry_client.create_project(
+            &creator,
+            &String::from_str(&s.env, "ipfs://QmBatchBoundaryOver"),
+            &0u64,
+            &test_metadata_hash(&s.env),
+        );
+        fundings.push_back((id, 1_0000000i128));
+    }
+
+    // 21 entries — must panic BatchTooLarge
+    s.vault_client
+        .batch_fund_projects(&fundings, &soroban_sdk::Vec::new(&s.env));
+}
