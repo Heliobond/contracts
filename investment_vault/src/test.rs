@@ -3511,6 +3511,67 @@ fn test_claim_settles_queued_withdrawal_then_second_claim_is_noop() {
     assert_eq!(usdc_client.balance(&investor), balance_after_first);
 }
 
+// ── Issue #1098: claim() must not underflow QueuedLiabilities ────────────────
+
+#[test]
+fn test_claim_returns_liabilities_underflow_error_on_corrupt_storage() {
+    // Simulate storage corruption: QueuedLiabilities is set to 0 while a
+    // non-zero queue entry exists.  Before the fix this would have caused an
+    // arithmetic underflow and an opaque panic; after the fix claim() must
+    // return VaultError::LiabilitiesUnderflow instead.
+    let s = setup();
+    let investor = Address::generate(&s.env);
+    let creator = Address::generate(&s.env);
+
+    mint_usdc(&s.env, &s.usdc_sac, &investor, 1_000_0000000i128);
+    let shares = s
+        .vault_client
+        .deposit(&investor, &1_000_0000000i128, &0i128, &u64::MAX);
+
+    // Push utilisation above 50% to force the withdrawal into the queue.
+    let registry_client = registry_contract::Client::new(&s.env, &s.registry);
+    registry_client.set_whitelist(&creator, &true, &0u64);
+    let project_id = registry_client.create_project(
+        &creator,
+        &String::from_str(&s.env, "ipfs://QmUnderflow"),
+        &0u64,
+        &test_metadata_hash(&s.env),
+    );
+    s.vault_client.fund_project(&project_id, &600_0000000i128);
+
+    s.env.ledger().with_mut(|li| {
+        li.sequence_number += 1;
+        li.timestamp += MIN_LOCK_PERIOD + 1;
+    });
+    // Queue the withdrawal (shares burned; USDC owed stored in QueueEntry).
+    s.vault_client.withdraw(&investor, &shares, &0);
+
+    // Restore enough liquidity so claimable_liquidity >= usdc_owed, so claim()
+    // reaches the subtraction — the underflow guard fires before that.
+    let funder = Address::generate(&s.env);
+    mint_usdc(&s.env, &s.usdc_sac, &funder, 2_000_0000000i128);
+    s.vault_client
+        .deposit(&funder, &2_000_0000000i128, &0i128, &u64::MAX);
+
+    // Corrupt storage: zero out QueuedLiabilities directly, simulating an
+    // external edit or a previous bug that left the counter out of sync.
+    s.env.as_contract(&s.vault_address, || {
+        s.env
+            .storage()
+            .persistent()
+            .set(&crate::types::VaultKey::QueuedLiabilities, &0i128);
+    });
+
+    // claim() must surface LiabilitiesUnderflow rather than underflowing.
+    assert_eq!(
+        s.vault_client.try_claim(),
+        Err(Ok(soroban_sdk::Error::from_contract_error(
+            VaultError::LiabilitiesUnderflow as u32
+        ))),
+        "claim() must return LiabilitiesUnderflow when QueuedLiabilities < usdc_owed"
+    );
+}
+
 // ── Issue #39: dynamic (volume-tiered) fee structure ─────────────────────────
 
 #[test]
