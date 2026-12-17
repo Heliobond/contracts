@@ -544,6 +544,15 @@ pub fn max_transaction_amount_set(env: &Env, amount: i128) {
     MaxTransactionAmountSet { amount }.publish(env);
 }
 
+#[contractevent]
+pub struct MaxBridgeMintAmountSet {
+    pub amount: i128,
+}
+
+pub fn max_bridge_mint_amount_set(env: &Env, amount: i128) {
+    MaxBridgeMintAmountSet { amount }.publish(env);
+}
+
 /// Emitted when the admin initiates an ownership transfer (#30).
 #[contractevent]
 pub struct OwnershipTransferred {

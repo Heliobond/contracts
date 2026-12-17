@@ -1702,6 +1702,15 @@ impl InvestmentVault {
         if amount <= 0 {
             panic_with_error!(&env, VaultError::AmountNotPositive);
         }
+        // #1102 — per-transaction bridge mint cap (0 means uncapped).
+        let cap: i128 = env
+            .storage()
+            .instance()
+            .get(&VaultKey::MaxBridgeMintAmount)
+            .unwrap_or(0);
+        if cap > 0 && amount > cap {
+            panic_with_error!(&env, VaultError::BridgeMintExceedsLimit);
+        }
         if Base::total_supply(&env) + amount > MAX_HBS_SUPPLY {
             panic_with_error!(&env, VaultError::MaxSupplyExceeded);
         }
@@ -1720,6 +1729,33 @@ impl InvestmentVault {
         }
         Base::burn(&env, &from, amount);
         events::bridge_burn(&env, &from, amount);
+    }
+
+    /// Set the per-transaction HBS mint cap for bridge operations (owner-only) (#1102).
+    ///
+    /// Pass 0 to remove the cap. Any positive value limits each `bridge_mint`
+    /// call to at most `amount` HBS shares; a compromised bridge contract can
+    /// then mint no more than this amount per transaction.
+    #[only_owner]
+    pub fn set_max_bridge_mint_amount(env: Env, amount: i128) {
+        require_not_paused(&env);
+        require_current_state(&env);
+        if amount < 0 {
+            panic_with_error!(&env, VaultError::AmountNotPositive);
+        }
+        env.storage()
+            .instance()
+            .set(&VaultKey::MaxBridgeMintAmount, &amount);
+        events::max_bridge_mint_amount_set(&env, amount);
+    }
+
+    /// Return the current per-transaction bridge mint cap (0 = no limit) (#1102).
+    pub fn max_bridge_mint_amount(env: Env) -> i128 {
+        require_current_state(&env);
+        env.storage()
+            .instance()
+            .get(&VaultKey::MaxBridgeMintAmount)
+            .unwrap_or(0)
     }
 
     // ── Wormhole bridge ────────────────────────────────────────────────────────
