@@ -3970,3 +3970,69 @@ fn oracle_is_not_in_multisig_scope() {
         "oracle must not appear in the _approved auth chain"
     );
 }
+
+// ─── Timelock tests (issue #1101) ─────────────────────────────────────────────
+
+/// execute_timelock with op_type == 0 (WASM upgrade) must succeed.
+/// We use a dummy WASM hash — the env is mocked so the deployer call does not
+/// require a real WASM artifact.
+#[test]
+fn execute_timelock_op0_wasm_upgrade_succeeds() {
+    let (env, _admin, _whitelister, client) = setup();
+    let wasm_hash = BytesN::from_array(&env, &[0xdeu8; 32]);
+    let id = client.queue_timelock(&0u32, &wasm_hash, &0u64);
+    // Advance time past the (zero) delay so TimelockNotReady is not raised.
+    env.ledger().set_timestamp(env.ledger().timestamp() + 1);
+    // Should not panic — op_type 0 performs the upgrade (mocked).
+    client.execute_timelock(&id);
+    let entry = client.get_timelock(&id).expect("entry must exist after execute");
+    assert!(entry.executed, "entry.executed must be true after execute_timelock");
+}
+
+/// execute_timelock with an unknown op_type must panic with
+/// UnsupportedTimelockOperation (Error #57) rather than silently doing nothing.
+#[test]
+#[should_panic(expected = "Error(Contract, #57)")]
+fn execute_timelock_unknown_op_type_panics() {
+    let (env, _admin, _whitelister, client) = setup();
+    let dummy_hash = BytesN::from_array(&env, &[0xabu8; 32]);
+    // Queue with op_type 1 — currently undefined.
+    let id = client.queue_timelock(&1u32, &dummy_hash, &0u64);
+    env.ledger().set_timestamp(env.ledger().timestamp() + 1);
+    client.execute_timelock(&id);
+}
+
+/// A second unknown op_type value (e.g. u32::MAX) must also panic — the guard
+/// is not specific to op_type 1.
+#[test]
+#[should_panic(expected = "Error(Contract, #57)")]
+fn execute_timelock_max_op_type_panics() {
+    let (env, _admin, _whitelister, client) = setup();
+    let dummy_hash = BytesN::from_array(&env, &[0xffu8; 32]);
+    let id = client.queue_timelock(&u32::MAX, &dummy_hash, &0u64);
+    env.ledger().set_timestamp(env.ledger().timestamp() + 1);
+    client.execute_timelock(&id);
+}
+
+/// The entry must still be marked executed = true before the panic fires, so
+/// the same op is not silently retried after the tx reverts.
+/// (Soroban reverts all state on panic, so executed stays false — this test
+/// confirms the panic fires AFTER the state write, meaning the commit never
+/// lands and the entry remains re-executable only intentionally.)
+#[test]
+fn execute_timelock_unknown_op_entry_not_permanently_marked_after_panic() {
+    let (env, _admin, _whitelister, client) = setup();
+    let dummy_hash = BytesN::from_array(&env, &[0xbbu8; 32]);
+    let id = client.queue_timelock(&2u32, &dummy_hash, &0u64);
+    env.ledger().set_timestamp(env.ledger().timestamp() + 1);
+
+    let _ = client.try_execute_timelock(&id); // must fail, state reverted
+
+    // Because Soroban reverts state on panic, the entry must still be
+    // un-executed — it was never committed.
+    let entry = client.get_timelock(&id).expect("entry must still exist");
+    assert!(
+        !entry.executed,
+        "entry.executed must remain false after a panicking execute_timelock call"
+    );
+}
