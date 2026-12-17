@@ -162,6 +162,8 @@ pub enum VaultError {
     ZeroShares = 65,
     /// record_compliance_event's `event_type` or `data` exceeds MAX_COMPLIANCE_FIELD_LEN (#718).
     ComplianceFieldTooLong = 70,
+    /// bridge_mint amount exceeds the configured per-transaction cap (#1102).
+    BridgeMintExceedsLimit = 72,
 }
 
 #[contracttype]
@@ -288,6 +290,8 @@ pub enum VaultKey {
     /// Deducted from `total_assets` so burned-but-unpaid shares don't inflate
     /// the share price for remaining holders.
     QueuedLiabilities,
+    /// Per-transaction HBS mint cap for bridge_mint (0 = no limit) (#1102).
+    MaxBridgeMintAmount,
 }
 
 /// Container for wormhole bridge data keys.
