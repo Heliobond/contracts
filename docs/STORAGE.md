@@ -6,6 +6,71 @@ This document enumerates every storage key used by the Heliobond contracts, the 
 
 ---
 
+## Persistent TTL policy (#930)
+
+**Converged policy:** every persistent entry uses a single threshold/target pair, capped by `max_entry_ttl`.
+
+| Parameter | `project_registry` | `investment_vault` |
+|-----------|-------------------|-------------------|
+| Threshold (extend when TTL below) | `17_280` ledgers (~1 day at 5 s/ledger) | `518_400` ledgers (~1 day at 5 s/ledger) |
+| Target TTL after extension | `518_400` ledgers (~30 days) | `6_312_000` ledgers (~1 year) |
+| Bounded by | `env.storage().max_entry_ttl()` (not currently applied — **gap**) | `env.storage().max_ttl()` (applied in `read_total_deposited` / `write_total_deposited`) |
+
+**Recommendation:** align both contracts to one pair — `threshold = 17_280`, `target = min(6_312_000, env.storage().max_ttl())` — and route every persistent write through a typed helper (as `write_persistent` in `project_registry`) so no key is left unextended.
+
+### Per-key TTL policy table
+
+Each row is one persistent key. "Extends TTL" lists every code path that calls `extend_ttl` on this key. Keys with **none** are at risk of silent expiry during prolonged inactivity.
+
+#### `project_registry` persistent keys
+
+| Key | Extends TTL | Threshold (ledgers) | Target (ledgers) | What breaks if it expires |
+|-----|-------------|---------------------|-----------------|---------------------------|
+| `DataKey::Project(u32)` | `write_project` → `write_persistent` on every mutating call | 17 280 | 518 400 | `get_project` panics `ProjectNotFound`; `fund_project` cross-contract call fails; compaction impossible |
+| `DataKey::Whitelist(Address)` | `write_whitelist_entry` (legacy bool side-effect) | 17 280 | 518 400 | Whitelisted creators appear un-whitelisted; `create_project` reverts |
+| `DataKey::WhitelistExpiry(Address)` | `write_whitelist_entry` → `write_persistent` | 17 280 | 518 400 | Expiry check always misses; expired whitelist treated as still valid |
+| `DataKey::Proposal(u32)` | `write_proposal` → `write_persistent` on creation and every vote | 17 280 | 518 400 | `cast_vote` / `execute_proposal` panic; governance permanently stuck |
+| `DataKey::HasVoted(u32, Address)` | `write_persistent` on `cast_vote` | 17 280 | 518 400 | Same address can double-vote after expiry |
+| `DataKey::Collateral(u32, Address)` | `write_persistent` on `deposit_collateral` | 17 280 | 518 400 | Balance reads as zero; collateral appears released; liquidation skipped |
+| `DataKey::CollateralTokens(u32)` | `write_persistent` on allowlist changes | 17 280 | 518 400 | Token set lost; collateral tracking broken for that project |
+| `DataKey::CreatorReputation(Address)` | `write_persistent` on `set_creator_reputation` | 17 280 | 518 400 | Reputation reads as 0; score-gated operations fail silently |
+| `DataKey::Arch(u32)` | `write_persistent` on `compact_archive` | 17 280 | 518 400 | `get_archive_summary` panics; compaction history lost |
+| `DataKey::ScoreHistorySlot(u32, u32)` | `write_persistent` on `update_impact_score` | 17 280 | 518 400 | Score history ring-buffer reads stale or missing slots |
+| `DataKey::ScoreHistoryTotal(u32)` | `write_persistent` on `update_impact_score` | 17 280 | 518 400 | Ring-buffer counter wrong; slots overwritten prematurely |
+| `DataKey::AcceptedCollateral(Address)` | `write_persistent` on allowlist mutation | 17 280 | 518 400 | Token appears not on allowlist; `deposit_collateral` reverts |
+
+**Instance keys** (`StateVersion`, `Whitelister`, `ProjectCounter`, `ProposalCounter`, `MultiSigSigners`, `MultiSigThreshold`, `Paused`, `PausedBy`, `EmergencyAdmin`, `Oracle`, `Vault`, `TimelockQueue`, `TimelockCounter`) are bumped automatically on every invocation — no per-key TTL management needed.
+
+#### `investment_vault` persistent keys
+
+| Key | Extends TTL | Threshold (ledgers) | Target (ledgers) | What breaks if it expires |
+|-----|-------------|---------------------|-----------------|---------------------------|
+| `VaultKey::TotalInvestments` | **none** | — | — | `take_reporting_snapshot` reads zero; cumulative stats lost |
+| `VaultKey::ProjectInvestment(u32)` | **none** | — | — | `compact_storage` cannot prune; `fund_project` reads zero (double-fund risk) |
+| `VaultKey::YieldPerShareAccum` | **none** | — | — | All yield calculations return zero; investors lose unclaimed yield |
+| `VaultKey::YieldDebt(Address)` | **none** | — | — | Investor can re-claim already-paid yield |
+| `VaultKey::UnclaimedYield` | **none** | — | — | NAV double-counts unclaimed yield; `total_assets` overstated |
+| `VaultKey::InsuranceFund` | **none** | — | — | Insurance fund reads zero; `claim_insurance` reverts |
+| `VaultKey::InsuranceClaimed(u32)` | **none** | — | — | Insurance can be claimed twice for the same project |
+| `VaultKey::TotalDeposited(Address)` | `read_total_deposited` on read; `write_total_deposited` on write | 518 400 | min(6 312 000, `max_ttl`) | Portfolio analytics show zero lifetime deposits |
+| `VaultKey::QueueHead` | **none** | — | — | Redemption queue head lost; queue processing skips entries |
+| `VaultKey::QueueTail` | **none** | — | — | New redemptions overwrite existing ones |
+| `VaultKey::QueueEntry(u64)` | **none** | — | — | Queued redemption lost; investor never paid |
+| `VaultKey::QueuedLiabilities` | **none** | — | — | `total_assets` overstated; withdrawals over-permitted |
+| `VaultKey::CarbonCreditBalance(Address)` | **none** | — | — | Carbon balance reads zero; transfers blocked |
+| `VaultKey::ComplianceEvent(u64)` | **none** | — | — | Compliance history incomplete; audit gaps |
+| `VaultKey::LastDeposit(Address)` | **none** | — | — | Deposit lock bypassed; flash-loan re-entry window widens |
+| `VaultKey::LastDepositLedger(Address)` | **none** | — | — | Withdrawal window check skipped after expiry |
+
+**Bridge persistent keys** (`BridgeDataKey::TrustedEmitter`, `BridgeDataKey::ConsumedVaa`) have no `extend_ttl` calls — a `ConsumedVaa` expiry allows VAA replay.
+
+**Instance keys** (`StateVersion`, `UsdcSac`, `Registry`, `CachedTotalAssets`, `ManagementFeeBps`, `ManagementFeeRecipient`, `TradingEnabled`, `MinCreditQuality`, `MinGreenImpact`, `Bridge`, `FlashLoanFee`, `FlashLoanActive`, `CarbonOracle`, `CarbonCreditPrice`, `MaxTransactionAmount`, `MultiSigSigners`, `MultiSigThreshold`, `Paused`, `PausedBy`, `DepositsPaused`, `DepositsPauseStart`, `WithdrawalsPaused`, `WithdrawalsPauseStart`, `DepositsPausedUntil`, `WithdrawalsPausedUntil`, `ComplianceEventCounter`, `ReportingSnapshot`, `EmergencyAdmin`, `WithdrawalWindowLedgers`, `VolumeTierThreshold`, `VolumeTierFeeBps`, `WormholeCore` via `BridgeDataKey`) are bumped automatically.
+
+> **Dead key:** `VaultKey::CachedExpectedReturns` was written in the constructor but never read. It was removed in #85; any deployed instance carrying it in persistent storage can drop it via `migrate_state`.
+
+
+---
+
 ## Storage tiers
 
 | Tier | Lifetime | Rent | Typical use |
@@ -43,6 +108,10 @@ per-contract sections below for field-level detail, size estimates, and access p
 | `Arch(u32)` | `ArchiveSummary` | Persistent | `project_registry` |
 | `ScoreHistorySlot(u32, u32)` | `ScoreHistoryEntry` | Persistent | `project_registry` |
 | `ScoreHistoryTotal(u32)` | `u32` | Persistent | `project_registry` |
+| `Whitelist(Address)` (legacy bool) | `bool` | Persistent | `project_registry` |
+| `WhitelistExpiry(Address)` | `WhitelistEntry` | Persistent | `project_registry` |
+| `CollateralTokens(u32)` | `Vec<Address>` | Persistent | `project_registry` |
+| `AcceptedCollateral(Address)` | `bool` | Persistent | `project_registry` |
 | `StateVersion` | `u32` | Instance | `investment_vault` |
 | `UsdcSac` | `Address` | Instance | `investment_vault` |
 | `Registry` | `Address` | Instance | `investment_vault` |
@@ -78,6 +147,19 @@ per-contract sections below for field-level detail, size estimates, and access p
 | `CarbonCreditBalance(Address)` | `i128` | Persistent | `investment_vault` |
 | `ComplianceEvent(u64)` | `ComplianceEventData` | Persistent | `investment_vault` |
 | `LastDeposit(Address)` | `u32` | Persistent | `investment_vault` |
+| `LastDepositLedger(Address)` | `u32` | Persistent | `investment_vault` |
+| `UnclaimedYield` | `i128` | Persistent | `investment_vault` |
+| `WithdrawalWindowLedgers` | `u32` | Instance | `investment_vault` |
+| `VolumeTierThreshold` | `i128` | Instance | `investment_vault` |
+| `VolumeTierFeeBps` | `u32` | Instance | `investment_vault` |
+| `FlashLoanActive` | `bool` | Instance | `investment_vault` |
+| `PausedBy` | `Symbol` | Instance | `investment_vault` |
+| `DepositsPaused` | `bool` | Instance | `investment_vault` |
+| `DepositsPauseStart` | `u64` | Instance | `investment_vault` |
+| `DepositsPausedUntil` | `u64` | Instance | `investment_vault` |
+| `WithdrawalsPaused` | `bool` | Instance | `investment_vault` |
+| `WithdrawalsPauseStart` | `u64` | Instance | `investment_vault` |
+| `WithdrawalsPausedUntil` | `u64` | Instance | `investment_vault` |
 | `WormholeCore` | `Address` | Instance | `investment_vault` (`BridgeDataKey`) |
 | `TrustedEmitter(u32, BytesN<32>)` | `bool` | Persistent | `investment_vault` (`BridgeDataKey`) |
 | `ConsumedVaa(BytesN<32>)` | `bool` | Persistent | `investment_vault` (`BridgeDataKey`) |
@@ -231,7 +313,9 @@ All configuration and global aggregate caches are in instance storage.
 | `VaultKey::QueuedLiabilities` | `i128` | ~17 | 16 | Sum of unpaid `usdc_owed` in the redemption queue; subtracted from `total_assets` (#613) |
 | `VaultKey::CarbonCreditBalance(Address)` | `i128` | ~30 | 16 | Carbon credit balance per address |
 | `VaultKey::ComplianceEvent(u64)` | `ComplianceEventData` | ~22 | ~100+ | A compliance event record |
-| `VaultKey::InsuranceClaimed(u32)` | `bool` | ~23 | 1 | One-time insurance claim flag per project |
+| `VaultKey::LastDeposit(Address)` | `u64` | ~25 | 8 | Ledger timestamp of last deposit; enforces `MIN_LOCK_PERIOD` (#33) |
+| `VaultKey::LastDepositLedger(Address)` | `u32` | ~28 | 4 | Ledger sequence of last deposit; enforces `WithdrawalWindowLedgers` (#530) |
+| `VaultKey::UnclaimedYield` | `i128` | ~18 | 16 | Total yield received but not claimed; excluded from NAV to prevent double-counting (#738) |
 
 ---
 
