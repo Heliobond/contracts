@@ -164,6 +164,9 @@ pub enum VaultError {
     ComplianceFieldTooLong = 70,
     /// bridge_mint amount exceeds the configured per-transaction cap (#1102).
     BridgeMintExceedsLimit = 72,
+    /// claim(): QueuedLiabilities would underflow below zero, indicating
+    /// storage corruption or an external edit (#1098).
+    LiabilitiesUnderflow = 73,
 }
 
 #[contracttype]

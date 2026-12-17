@@ -940,7 +940,11 @@ impl InvestmentVault {
             liquid -= entry.usdc_owed;
             total_paid += entry.usdc_owed;
             idx += 1;
-            let liabilities = queued_liabilities(&env) - entry.usdc_owed;
+            let current_liabilities = queued_liabilities(&env);
+            if current_liabilities < entry.usdc_owed {
+                panic_with_error!(&env, VaultError::LiabilitiesUnderflow);
+            }
+            let liabilities = current_liabilities - entry.usdc_owed;
             set_queued_liabilities(&env, liabilities);
 
             soroban_sdk::token::TokenClient::new(&env, &usdc_sac).transfer(
