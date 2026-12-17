@@ -131,6 +131,10 @@ pub enum RegistryError {
     MultisigEnabledUseApprovedVariant = 51,
     /// Project has outstanding collateral that must be released first (#766).
     ProjectHasCollateral = 52,
+    /// execute_timelock was called with an op_type value that has no registered
+    /// handler (issue #1101). The operation is not executed and the caller is
+    /// informed so they can investigate the queued entry.
+    UnsupportedTimelockOperation = 57,
 }
 
 /// Certification state for a green project (#130).

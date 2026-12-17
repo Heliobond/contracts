@@ -1214,6 +1214,10 @@ impl ProjectRegistry {
 
         if entry.op_type == 0 {
             env.deployer().update_current_contract_wasm(entry.target);
+        } else {
+            // Unknown op_type: panic so the caller knows the operation was
+            // not performed and can investigate the queued entry (#1101).
+            panic_with_error!(&env, RegistryError::UnsupportedTimelockOperation);
         }
     }
 
