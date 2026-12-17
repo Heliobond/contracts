@@ -4439,6 +4439,85 @@ fn test_bridge_burn_rejects_non_positive_amount() {
     s.vault_client.bridge_burn(&investor, &-1);
 }
 
+// ── Issue #1102: bridge_mint per-transaction cap ─────────────────────────────
+
+#[test]
+fn test_bridge_mint_within_cap_succeeds() {
+    let s = setup();
+    let bridge = Address::generate(&s.env);
+    let recipient = Address::generate(&s.env);
+
+    s.vault_client.set_bridge(&bridge);
+    s.vault_client.set_max_bridge_mint_amount(&500_0000000i128);
+
+    s.env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+        address: &bridge,
+        invoke: &soroban_sdk::testutils::MockAuthInvoke {
+            contract: &s.vault_address,
+            fn_name: "bridge_mint",
+            args: (&recipient, &500_0000000i128).into_val(&s.env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    s.vault_client.bridge_mint(&recipient, &500_0000000i128);
+    assert_eq!(s.vault_client.balance(&recipient), 500_0000000i128);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #72)")]
+fn test_bridge_mint_rejects_amount_exceeding_cap() {
+    let s = setup();
+    let bridge = Address::generate(&s.env);
+    let recipient = Address::generate(&s.env);
+
+    s.vault_client.set_bridge(&bridge);
+    s.vault_client.set_max_bridge_mint_amount(&100_0000000i128);
+
+    s.env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+        address: &bridge,
+        invoke: &soroban_sdk::testutils::MockAuthInvoke {
+            contract: &s.vault_address,
+            fn_name: "bridge_mint",
+            args: (&recipient, &101_0000000i128).into_val(&s.env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    s.vault_client.bridge_mint(&recipient, &101_0000000i128);
+}
+
+#[test]
+fn test_bridge_mint_cap_zero_means_uncapped() {
+    let s = setup();
+    let bridge = Address::generate(&s.env);
+    let recipient = Address::generate(&s.env);
+
+    s.vault_client.set_bridge(&bridge);
+    // Explicitly set cap to 0 (no limit)
+    s.vault_client.set_max_bridge_mint_amount(&0i128);
+
+    let large_amount = 1_000_0000000i128;
+    s.env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+        address: &bridge,
+        invoke: &soroban_sdk::testutils::MockAuthInvoke {
+            contract: &s.vault_address,
+            fn_name: "bridge_mint",
+            args: (&recipient, &large_amount).into_val(&s.env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    s.vault_client.bridge_mint(&recipient, &large_amount);
+    assert_eq!(s.vault_client.balance(&recipient), large_amount);
+}
+
+#[test]
+fn test_max_bridge_mint_amount_getter_returns_zero_by_default() {
+    let s = setup();
+    assert_eq!(s.vault_client.max_bridge_mint_amount(), 0i128);
+}
+
 // ── complete_bridge_transfer — mock Wormhole core ──────────────────────────
 
 /// Minimal mock Wormhole core contract that returns a pre-configured
