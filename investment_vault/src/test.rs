@@ -5681,3 +5681,47 @@ fn test_batch_fund_projects_over_max_size_panics() {
     s.vault_client
         .batch_fund_projects(&fundings, &soroban_sdk::Vec::new(&s.env));
 }
+
+// ── #1092: settle_project must invalidate CachedExpectedReturns ──────────────
+
+#[test]
+fn test_get_expected_returns_recomputes_after_settle_project() {
+    // Arrange: fund a project, let time pass so expected returns > 0,
+    // prime the cache, then settle — the next call must reflect the impairment.
+    let s = setup();
+    s.env.ledger().with_mut(|l| l.timestamp = 1_000);
+
+    let investor = Address::generate(&s.env);
+    mint_usdc(&s.env, &s.usdc_sac, &investor, 1_000_0000000i128);
+    s.vault_client
+        .deposit(&investor, &1_000_0000000i128, &0i128, &u64::MAX);
+
+    // Create a project that becomes mature at timestamp 1_000 + 3_600
+    let (project_id, _owner) = create_maturing_project(&s, 1_000 + 3_600);
+
+    let registry = registry_contract::Client::new(&s.env, &s.registry);
+    registry.update_impact_score(&project_id, &80, &20);
+
+    s.vault_client.fund_project(&project_id, &100_0000000i128);
+
+    // Advance past maturity so returns accrue and settle_project is allowed.
+    s.env
+        .ledger()
+        .with_mut(|l| l.timestamp = 1_000 + 3_600 + 86_400);
+
+    // Prime the cache: this call populates CachedExpectedReturns.
+    let cached_before = s.vault_client.get_expected_returns();
+    assert!(cached_before > 0, "expected returns must be > 0 before settle");
+
+    // Settle the project — impairment writes off the outstanding principal
+    // and must invalidate CachedExpectedReturns.
+    s.vault_client.settle_project(&project_id);
+
+    // The post-settle value must be freshly computed (not the stale cache).
+    // TotalInvestments is now 0 (impairment written off), so expected returns = 0.
+    let after_settle = s.vault_client.get_expected_returns();
+    assert_eq!(
+        after_settle, 0,
+        "expected returns must recompute to 0 after all projects are settled"
+    );
+}

@@ -1451,6 +1451,12 @@ impl InvestmentVault {
             .persistent()
             .set(&VaultKey::ProjectSettled(project_id), &true);
 
+        // Invalidate the cached expected-returns so the next call recomputes
+        // from the updated TotalInvestments (settlement writes off impairment).
+        env.storage()
+            .persistent()
+            .remove(&VaultKey::CachedExpectedReturns);
+
         let repaid = read_i128(&env, &VaultKey::ProjectRepaid(project_id));
         events::project_settled(&env, project_id, repaid + impairment, repaid, impairment);
     }
