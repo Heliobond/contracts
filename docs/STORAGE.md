@@ -214,6 +214,9 @@ All configuration and counters are in instance storage. The instance TTL is bump
 | `DataKey::Collateral(u32, Address)` | `i128` | ~47 | 16 | Collateral balance for (project, token) |
 | `DataKey::CreatorReputation(Address)` | `u32` | ~49 | 4 | Reputation score 0–100 for a creator |
 | `DataKey::Arch(u32)` | `ArchiveSummary` | ~9 | ~52 | Compact record for compacted projects (#73) |
+| `DataKey::WhitelistExpiry(Address)` | `WhitelistEntry` | ~44 | ~40 | Whitelist entry with expiry timestamp; replaces legacy `Whitelist` bool (#752) |
+| `DataKey::CollateralTokens(u32)` | `Vec<Address>` | ~26 | variable | Accepted collateral token list for a project (#603) |
+| `DataKey::AcceptedCollateral(Address)` | `bool` | ~44 | 1 | Whether a token address is on the accepted-collateral allowlist (#603) |
 
 #### `ProjectData` layout
 
