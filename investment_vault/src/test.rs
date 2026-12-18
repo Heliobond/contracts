@@ -5726,6 +5726,83 @@ fn test_get_expected_returns_recomputes_after_settle_project() {
     );
 }
 
+// ── #886: cap invariants ──────────────────────────────────────────────────────
+
+/// Compile-time and runtime assertions for the relationships documented in the
+/// `MAX_DEPOSIT` / `MAX_HBS_SUPPLY` / `MAX_INVESTMENT_PER_PROJECT` comment
+/// block in lib.rs (#886).
+///
+/// These tests are intentionally simple — their purpose is to make a future
+/// change to any one constant fail loudly if it violates the documented model.
+mod cap_invariants {
+    use super::*;
+
+    /// MAX_HBS_SUPPLY must remain strictly greater than MAX_DEPOSIT so that the
+    /// per-depositor cap is never the binding constraint on supply minting.
+    #[test]
+    fn max_hbs_supply_exceeds_max_deposit() {
+        assert!(
+            MAX_HBS_SUPPLY > MAX_DEPOSIT,
+            "MAX_HBS_SUPPLY ({MAX_HBS_SUPPLY}) must be > MAX_DEPOSIT ({MAX_DEPOSIT}); \
+             a single deposit would immediately hit the supply ceiling"
+        );
+    }
+
+    /// MAX_DEPOSIT multiplied by MAX_SCORE must not overflow i128.
+    /// Several vault paths multiply a USDC amount by a score value; this guards
+    /// the worst-case single-step product at the deposit ceiling.
+    #[test]
+    fn max_deposit_times_max_score_no_overflow() {
+        assert!(
+            MAX_DEPOSIT.checked_mul(MAX_SCORE as i128).is_some(),
+            "MAX_DEPOSIT ({MAX_DEPOSIT}) × MAX_SCORE ({MAX_SCORE}) overflows i128; \
+             either cap must be reduced to avoid arithmetic panics in score-weighted paths"
+        );
+    }
+
+    /// MAX_INVESTMENT_PER_PROJECT must be strictly less than MAX_DEPOSIT.
+    /// It is a diversification constraint (a single depositor cannot direct
+    /// the entire vault into one project), not a vault-capacity limit.
+    #[test]
+    fn max_investment_per_project_less_than_max_deposit() {
+        assert!(
+            MAX_INVESTMENT_PER_PROJECT < MAX_DEPOSIT,
+            "MAX_INVESTMENT_PER_PROJECT ({MAX_INVESTMENT_PER_PROJECT}) must be < \
+             MAX_DEPOSIT ({MAX_DEPOSIT}); see cap-relationship comment in lib.rs"
+        );
+    }
+
+    /// MAX_INVESTMENT_PER_PROJECT must be positive so the investment logic
+    /// can never divide by zero or treat every project as uncapped.
+    #[test]
+    fn max_investment_per_project_is_positive() {
+        assert!(
+            MAX_INVESTMENT_PER_PROJECT > 0,
+            "MAX_INVESTMENT_PER_PROJECT must be > 0"
+        );
+    }
+
+    /// Documents the minimum number of active projects required to fully deploy
+    /// a vault that holds MAX_DEPOSIT USDC under the current per-project cap.
+    /// This is an informational assertion — it passes as long as the computed
+    /// value is a positive integer, confirming the caps are consistent.
+    #[test]
+    fn minimum_projects_to_deploy_max_deposit_is_positive() {
+        // Integer ceiling: ceil(MAX_DEPOSIT / MAX_INVESTMENT_PER_PROJECT)
+        let min_projects =
+            (MAX_DEPOSIT + MAX_INVESTMENT_PER_PROJECT - 1) / MAX_INVESTMENT_PER_PROJECT;
+        assert!(
+            min_projects > 0,
+            "computed minimum project count must be positive; \
+             MAX_DEPOSIT={MAX_DEPOSIT}, MAX_INVESTMENT_PER_PROJECT={MAX_INVESTMENT_PER_PROJECT}"
+        );
+        // Print for documentation purposes (visible with `cargo test -- --nocapture`)
+        std::eprintln!(
+            "[cap_invariants] To deploy MAX_DEPOSIT ({MAX_DEPOSIT}) at \
+             MAX_INVESTMENT_PER_PROJECT ({MAX_INVESTMENT_PER_PROJECT}) per project, \
+             the registry needs at least {min_projects} active projects."
+        );
+    }
 // ── Issue #905: shared HealthStatus — new invariant fields ───────────────────
 
 /// health_check reports reserve_shortfall when USDC balance < insurance reserve.
