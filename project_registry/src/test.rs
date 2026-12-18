@@ -2443,6 +2443,158 @@ fn test_set_project_status_rejects_archived_target_and_source() {
         .is_err());
 }
 
+
+// ── Status transition state-matrix tests (#896) ──────────────────────────────
+
+#[test]
+fn test_status_transition_matrix_allowed_moves() {
+    // Pending → Active
+    {
+        let (env, _admin, _whitelister, client) = setup();
+        let creator = Address::generate(&env);
+        client.set_whitelist(&creator, &true, &0u64);
+        let id = client.create_project(&creator, &String::from_str(&env, "ipfs://QmMa1"), &0u64, &test_metadata_hash(&env));
+        client.set_project_status(&id, &ProjectStatus::Active);
+        assert_eq!(client.get_project(&id).status, ProjectStatus::Active);
+    }
+    // Pending → Cancelled
+    {
+        let (env, _admin, _whitelister, client) = setup();
+        let creator = Address::generate(&env);
+        client.set_whitelist(&creator, &true, &0u64);
+        let id = client.create_project(&creator, &String::from_str(&env, "ipfs://QmMa2"), &0u64, &test_metadata_hash(&env));
+        client.set_project_status(&id, &ProjectStatus::Cancelled);
+        assert_eq!(client.get_project(&id).status, ProjectStatus::Cancelled);
+    }
+    // Active → Funded
+    {
+        let (env, _admin, _whitelister, client) = setup();
+        let creator = Address::generate(&env);
+        client.set_whitelist(&creator, &true, &0u64);
+        let id = client.create_project(&creator, &String::from_str(&env, "ipfs://QmMa3"), &0u64, &test_metadata_hash(&env));
+        client.set_project_status(&id, &ProjectStatus::Active);
+        client.set_project_status(&id, &ProjectStatus::Funded);
+        assert_eq!(client.get_project(&id).status, ProjectStatus::Funded);
+    }
+    // Active → Cancelled
+    {
+        let (env, _admin, _whitelister, client) = setup();
+        let creator = Address::generate(&env);
+        client.set_whitelist(&creator, &true, &0u64);
+        let id = client.create_project(&creator, &String::from_str(&env, "ipfs://QmMa4"), &0u64, &test_metadata_hash(&env));
+        client.set_project_status(&id, &ProjectStatus::Active);
+        client.set_project_status(&id, &ProjectStatus::Cancelled);
+        assert_eq!(client.get_project(&id).status, ProjectStatus::Cancelled);
+    }
+    // Funded → Completed
+    {
+        let (env, _admin, _whitelister, client) = setup();
+        let creator = Address::generate(&env);
+        client.set_whitelist(&creator, &true, &0u64);
+        let id = client.create_project(&creator, &String::from_str(&env, "ipfs://QmMa5"), &0u64, &test_metadata_hash(&env));
+        client.set_project_status(&id, &ProjectStatus::Active);
+        client.set_project_status(&id, &ProjectStatus::Funded);
+        client.set_project_status(&id, &ProjectStatus::Completed);
+        assert_eq!(client.get_project(&id).status, ProjectStatus::Completed);
+    }
+}
+
+#[test]
+fn test_status_transition_matrix_rejected_backwards_and_skip() {
+    // (from_steps, to) — from_steps = how many forward steps to take first
+    let cases: &[(usize, ProjectStatus)] = &[
+        // backwards moves
+        (1, ProjectStatus::Pending),   // Active → Pending
+        (2, ProjectStatus::Pending),   // Funded → Pending
+        (2, ProjectStatus::Active),    // Funded → Active
+        (3, ProjectStatus::Pending),   // Completed → Pending
+        (3, ProjectStatus::Active),    // Completed → Active
+        (3, ProjectStatus::Funded),    // Completed → Funded
+        // skip-ahead
+        (0, ProjectStatus::Funded),    // Pending → Funded
+        (0, ProjectStatus::Completed), // Pending → Completed
+        (1, ProjectStatus::Completed), // Active → Completed
+        // Archived must go through archive_project
+        (0, ProjectStatus::Archived),  // Pending → Archived
+        (1, ProjectStatus::Archived),  // Active → Archived
+        (2, ProjectStatus::Archived),  // Funded → Archived
+    ];
+
+    let forward = [
+        ProjectStatus::Active,
+        ProjectStatus::Funded,
+        ProjectStatus::Completed,
+    ];
+
+    for (steps, target) in cases {
+        let (env, _admin, _whitelister, client) = setup();
+        let creator = Address::generate(&env);
+        client.set_whitelist(&creator, &true, &0u64);
+        let id = client.create_project(
+            &creator,
+            &String::from_str(&env, "ipfs://QmMaRej"),
+            &0u64,
+            &test_metadata_hash(&env),
+        );
+        for s in forward.iter().take(*steps) {
+            client.set_project_status(&id, s);
+        }
+        assert!(
+            client.try_set_project_status(&id, target).is_err(),
+            "Expected rejected transition after {} steps to {:?}",
+            steps,
+            target,
+        );
+    }
+}
+
+#[test]
+fn test_status_transition_cancelled_is_terminal() {
+    let (env, _admin, _whitelister, client) = setup();
+    let creator = Address::generate(&env);
+    client.set_whitelist(&creator, &true, &0u64);
+    let id = client.create_project(
+        &creator,
+        &String::from_str(&env, "ipfs://QmCancelled"),
+        &0u64,
+        &test_metadata_hash(&env),
+    );
+    client.set_project_status(&id, &ProjectStatus::Cancelled);
+    for target in [
+        ProjectStatus::Pending,
+        ProjectStatus::Active,
+        ProjectStatus::Funded,
+        ProjectStatus::Completed,
+        ProjectStatus::Archived,
+    ] {
+        assert!(
+            client.try_set_project_status(&id, &target).is_err(),
+            "Cancelled should be terminal"
+        );
+    }
+}
+
+#[test]
+fn test_status_transition_funded_cannot_be_cancelled() {
+    let (env, _admin, _whitelister, client) = setup();
+    let creator = Address::generate(&env);
+    client.set_whitelist(&creator, &true, &0u64);
+    let id = client.create_project(
+        &creator,
+        &String::from_str(&env, "ipfs://QmFundedNoCan"),
+        &0u64,
+        &test_metadata_hash(&env),
+    );
+    client.set_project_status(&id, &ProjectStatus::Active);
+    client.set_project_status(&id, &ProjectStatus::Funded);
+    assert!(
+        client
+            .try_set_project_status(&id, &ProjectStatus::Cancelled)
+            .is_err(),
+        "Funded → Cancelled must be rejected"
+    );
+}
+
 // ── Migration tests (#64) ──────────────────────────────────────────────────────
 
 #[test]
