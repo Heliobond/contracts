@@ -89,6 +89,8 @@ pub enum VaultError {
     MaxSupplyExceeded = 38,
     /// Attempted to fund a project owned by the vault's own admin (#14).
     SelfFundingNotAllowed = 39,
+    /// compact_storage project range exceeds MAX_COMPACT_STORAGE_PROJECTS.
+    CompactStorageLimitExceeded = 40,
     /// A batch funding request contains duplicate project IDs (#188).
     DuplicateProjectId = 40,
     /// batch_deposit received an empty investor list (#178).
@@ -373,17 +375,9 @@ pub struct HBSTokenInfo {
 }
 
 /// Consolidated operational status for monitoring/health-check integrations (#77).
-///
-/// Bundles the getters an off-chain monitor would otherwise have to poll
-/// individually into a single call.
-#[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub struct HealthStatus {
-    pub state_version: u32,
-    pub is_paused: bool,
-    pub utilization_bps: u32,
-    pub has_emergency_admin: bool,
-}
+/// Re-exported from the shared `multisig` crate (#905).
+/// Both contracts surface the same type so monitoring tools need only one definition.
+pub use multisig::HealthStatus;
 
 /// A pending withdrawal claim created when vault liquidity is insufficient (#3).
 /// Shares are burned immediately at enqueue; this records the fixed USDC owed.

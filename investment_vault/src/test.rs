@@ -5803,4 +5803,55 @@ mod cap_invariants {
              the registry needs at least {min_projects} active projects."
         );
     }
+// ── Issue #905: shared HealthStatus — new invariant fields ───────────────────
+
+/// health_check reports reserve_shortfall when USDC balance < insurance reserve.
+#[test]
+fn test_health_check_reserve_shortfall() {
+    let s = setup();
+
+    // Write an insurance-fund balance larger than what the vault holds.
+    s.env.as_contract(&s.vault_address, || {
+        s.env
+            .storage()
+            .persistent()
+            .set(&crate::types::VaultKey::InsuranceFund, &999_999_999_999i128);
+    });
+
+    let status = s.vault_client.health_check();
+    assert!(status.reserve_shortfall, "expected reserve_shortfall to be true when insurance_fund > liquid_usdc");
+}
+
+/// health_check reports expected_returns_cached = true when the cache key exists.
+#[test]
+fn test_health_check_expected_returns_cached() {
+    let s = setup();
+
+    // Write a dummy cached value.
+    s.env.as_contract(&s.vault_address, || {
+        s.env
+            .storage()
+            .instance()
+            .set(&crate::types::VaultKey::CachedExpectedReturns, &42i128);
+    });
+
+    let status = s.vault_client.health_check();
+    assert!(status.expected_returns_cached, "expected expected_returns_cached to be true when cache entry exists");
+}
+
+/// health_check reports registry_configured = true for a normally initialised vault.
+#[test]
+fn test_health_check_registry_configured() {
+    let s = setup();
+    let status = s.vault_client.health_check();
+    assert!(status.registry_configured, "expected registry_configured to be true after vault initialization");
+}
+
+/// health_check reports reserve_shortfall = false when vault has sufficient USDC.
+#[test]
+fn test_health_check_no_shortfall_when_sufficient_usdc() {
+    let s = setup();
+    // Fresh vault has zero insurance reserve and zero balance — no shortfall.
+    let status = s.vault_client.health_check();
+    assert!(!status.reserve_shortfall, "expected no reserve_shortfall on a fresh vault");
 }

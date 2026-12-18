@@ -3182,6 +3182,106 @@ fn test_delete_project_checks_only_the_target_project() {
     );
 }
 
+// ── sweep_orphaned_collateral (#898) ─────────────────────────────────────────
+
+#[test]
+fn test_sweep_orphaned_collateral_recovers_funds_after_delete() {
+    // Deposit collateral, then force-delete the project record by directly
+    // removing it from storage (simulating the pre-fix state where delete_project
+    // could leave Collateral entries behind).  Verify sweep transfers the balance.
+    let (env, _admin, _whitelister, client) = setup();
+    let creator = Address::generate(&env);
+    client.set_whitelist(&creator, &true, &0u64);
+    let project_id = client.create_project(
+        &creator,
+        &String::from_str(&env, "ipfs://Qm"),
+        &0u64,
+        &test_metadata_hash(&env),
+    );
+    let token_admin = Address::generate(&env);
+    let token_sac = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    soroban_sdk::token::StellarAssetClient::new(&env, &token_sac).mint(&creator, &1_000i128);
+    client.set_accepted_collateral(&token_sac, &true);
+    client.deposit_collateral(&project_id, &creator, &token_sac, &400i128);
+
+    // Simulate pre-fix orphaning: remove the project record without clearing
+    // the Collateral entry (mimics what old delete_project/compact_archive did).
+    env.storage()
+        .persistent()
+        .remove(&crate::types::DataKey::Project(project_id));
+
+    // The balance is still in storage and still retrievable.
+    assert_eq!(client.get_collateral(&project_id, &token_sac), 400i128);
+
+    let recipient = Address::generate(&env);
+    client.sweep_orphaned_collateral(&project_id, &token_sac, &recipient);
+
+    // Collateral entry is zeroed after sweep.
+    assert_eq!(client.get_collateral(&project_id, &token_sac), 0i128);
+
+    // Recipient received the tokens.
+    assert_eq!(
+        soroban_sdk::token::TokenClient::new(&env, &token_sac).balance(&recipient),
+        400i128
+    );
+}
+
+#[test]
+fn test_sweep_orphaned_collateral_panics_when_project_still_exists() {
+    let (env, _admin, _whitelister, client) = setup();
+    let creator = Address::generate(&env);
+    client.set_whitelist(&creator, &true, &0u64);
+    let project_id = client.create_project(
+        &creator,
+        &String::from_str(&env, "ipfs://Qm"),
+        &0u64,
+        &test_metadata_hash(&env),
+    );
+    let token_admin = Address::generate(&env);
+    let token_sac = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    client.set_accepted_collateral(&token_sac, &true);
+    soroban_sdk::token::StellarAssetClient::new(&env, &token_sac).mint(&creator, &100i128);
+    client.deposit_collateral(&project_id, &creator, &token_sac, &100i128);
+
+    let recipient = Address::generate(&env);
+    // Project record still present — sweep must refuse (use release_collateral instead).
+    assert_eq!(
+        client.try_sweep_orphaned_collateral(&project_id, &token_sac, &recipient),
+        Err(Ok(contract_error(RegistryError::ProjectNotFound)))
+    );
+}
+
+#[test]
+fn test_sweep_orphaned_collateral_panics_when_no_balance() {
+    let (env, _admin, _whitelister, client) = setup();
+    let creator = Address::generate(&env);
+    client.set_whitelist(&creator, &true, &0u64);
+    let project_id = client.create_project(
+        &creator,
+        &String::from_str(&env, "ipfs://Qm"),
+        &0u64,
+        &test_metadata_hash(&env),
+    );
+    let token_admin = Address::generate(&env);
+    let token_sac = env
+        .register_stellar_asset_contract_v2(token_admin.clone())
+        .address();
+    // Remove project record to simulate orphaned state, but no collateral was deposited.
+    env.storage()
+        .persistent()
+        .remove(&crate::types::DataKey::Project(project_id));
+
+    let recipient = Address::generate(&env);
+    assert_eq!(
+        client.try_sweep_orphaned_collateral(&project_id, &token_sac, &recipient),
+        Err(Ok(contract_error(RegistryError::NoCollateral)))
+    );
+}
+
 // ── Governance (#732) ────────────────────────────────────────────────────────
 
 #[test]
@@ -4035,4 +4135,19 @@ fn execute_timelock_unknown_op_entry_not_permanently_marked_after_panic() {
         !entry.executed,
         "entry.executed must remain false after a panicking execute_timelock call"
     );
+}
+
+// ── Issue #905: shared HealthStatus — vault-specific fields are zero/false for registry ──
+
+/// Vault-specific fields in the shared HealthStatus are always zero/false from the registry.
+#[test]
+fn test_health_check_vault_fields_are_zero_for_registry() {
+    let (_env, _admin, _whitelister, client) = setup();
+    let status = client.health_check();
+
+    // These fields are only meaningful on the vault side.
+    assert_eq!(status.utilization_bps, 0, "utilization_bps should be 0 for registry");
+    assert!(!status.reserve_shortfall, "reserve_shortfall should be false for registry");
+    assert!(!status.expected_returns_cached, "expected_returns_cached should be false for registry");
+    assert!(!status.registry_configured, "registry_configured should be false for registry (not applicable)");
 }

@@ -365,3 +365,47 @@ mod tests {
         assert!(!is_approval_sufficient(5, 0));
     }
 }
+
+// ============================================================================
+// Shared HealthStatus (#905)
+// ============================================================================
+
+use soroban_sdk::contracttype;
+
+/// Shared health-status type returned by `health_check()` on both contracts.
+///
+/// Fields are populated cheaply from in-memory / instance storage so the call
+/// can be made by an off-chain monitor without paying for persistent-storage
+/// reads. See `docs/NOTIFICATIONS.md` for the monitoring surface this feeds.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct HealthStatus {
+    /// Stored state version.  Callers can compare this against the expected
+    /// version for the deployed build to detect a missed migration.
+    pub state_version: u32,
+    /// True while the contract is paused via `pause()`.
+    pub is_paused: bool,
+    /// True when an emergency-admin address has been configured.
+    pub has_emergency_admin: bool,
+
+    // ── Registry-specific fields ──────────────────────────────────────────
+    /// (Registry only) Total number of projects ever created.  0 for the vault.
+    pub total_projects: u32,
+
+    // ── Vault-specific fields ─────────────────────────────────────────────
+    /// (Vault only) Current utilization in basis points
+    /// (`total_investments * 10_000 / (liquid_usdc + total_investments)`).
+    /// 0 for the registry.
+    pub utilization_bps: u32,
+    /// (Vault only) True when the raw USDC balance is less than the
+    /// insurance-fund reserve — i.e. the vault is technically insolvent on
+    /// the insurance leg.  False for the registry.
+    pub reserve_shortfall: bool,
+    /// (Vault only) True when a `CachedExpectedReturns` entry exists in
+    /// instance storage, meaning the cache may be stale.  False for the
+    /// registry.
+    pub expected_returns_cached: bool,
+    /// (Vault only) True when the registry address has been configured.
+    /// False for the registry (field is not applicable there).
+    pub registry_configured: bool,
+}
