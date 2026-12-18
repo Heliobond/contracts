@@ -419,3 +419,30 @@ pub struct OracleSet {
 pub fn oracle_set(env: &Env, oracle: &Option<Address>) {
     OracleSet { oracle: oracle.clone() }.publish(env);
 }
+
+/// Emitted when the owner recovers collateral that became orphaned after the
+/// project record was deleted without first clearing the balance (#898).
+#[contractevent]
+pub struct OrphanedCollateralSwept {
+    #[topic]
+    pub project_id: u32,
+    pub token: Address,
+    pub recipient: Address,
+    pub amount: i128,
+}
+
+pub fn orphaned_collateral_swept(
+    env: &Env,
+    project_id: u32,
+    token: &Address,
+    recipient: &Address,
+    amount: i128,
+) {
+    OrphanedCollateralSwept {
+        project_id,
+        token: token.clone(),
+        recipient: recipient.clone(),
+        amount,
+    }
+    .publish(env);
+}

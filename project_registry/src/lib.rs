@@ -1058,6 +1058,47 @@ impl ProjectRegistry {
         liquidate_collateral_internal(env, project_id, token, recipient);
     }
 
+    /// Recover collateral that was orphaned when a project record was deleted
+    /// while a `Collateral(project_id, token)` storage entry still existed (#898).
+    ///
+    /// This path is intentionally separate from `liquidate_collateral` because
+    /// the project record is gone — normal preconditions (maturity date, vault
+    /// recipient restriction) cannot be evaluated.  The function therefore
+    /// requires explicit owner authorisation and accepts any `recipient`.
+    ///
+    /// Panics with `NoCollateral` if the entry is absent or zero.
+    #[only_owner]
+    pub fn sweep_orphaned_collateral(
+        env: Env,
+        project_id: u32,
+        token: Address,
+        recipient: Address,
+    ) {
+        require_not_paused(&env);
+        require_current_state(&env);
+        // The project record must be absent — if it still exists, use
+        // release_collateral or liquidate_collateral instead.
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::Project(project_id))
+        {
+            panic_with_error!(&env, RegistryError::ProjectNotFound);
+        }
+        let key = DataKey::Collateral(project_id, token.clone());
+        let balance: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        if balance <= 0 {
+            panic_with_error!(&env, RegistryError::NoCollateral);
+        }
+        env.storage().persistent().remove(&key);
+        TokenClient::new(&env, &token).transfer(
+            &env.current_contract_address(),
+            &recipient,
+            &balance,
+        );
+        events::orphaned_collateral_swept(&env, project_id, &token, &recipient, balance);
+    }
+
     #[only_owner]
     pub fn set_multisig_admin(env: Env, signers: Vec<Address>, threshold: u32) {
         validate_multisig_config(&env, &signers, threshold);
