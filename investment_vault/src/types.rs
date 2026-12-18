@@ -89,6 +89,8 @@ pub enum VaultError {
     MaxSupplyExceeded = 38,
     /// Attempted to fund a project owned by the vault's own admin (#14).
     SelfFundingNotAllowed = 39,
+    /// compact_storage project range exceeds MAX_COMPACT_STORAGE_PROJECTS.
+    CompactStorageLimitExceeded = 40,
     /// A batch funding request contains duplicate project IDs (#188).
     DuplicateProjectId = 40,
     /// batch_deposit received an empty investor list (#178).

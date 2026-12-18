@@ -88,6 +88,8 @@ pub enum RegistryError {
     Paused = 35,
     /// Caller is neither the owner nor the configured emergency admin.
     NotEmergencyAdmin = 36,
+    /// compact_storage product (project_ids.len() * tokens.len()) exceeds MAX_COMPACT_STORAGE_PAIRS.
+    CompactStorageLimitExceeded = 37,
     /// Batch score update request exceeds the configured maximum batch size (#31).
     BatchTooLarge = 37,
     /// Project is already certified with the target status.

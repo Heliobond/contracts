@@ -45,6 +45,11 @@ const MAX_DISCOUNT_BPS: u32 = 500;
 /// Upper bound for credit-quality and green-impact score inputs (#386).
 const MAX_SCORE: u32 = 100;
 const MAX_MULTISIG_SIGNERS: u32 = 10;
+/// Maximum allowed Cartesian-product size for `compact_storage`.
+/// The function loops over every (project_id, token) pair, so the work is
+/// O(project_ids.len() * tokens.len()).  This constant caps that product to
+/// keep CPU and ledger-read budgets predictable.
+const MAX_COMPACT_STORAGE_PAIRS: u64 = 20;
 const MAX_SCORE_HISTORY: u32 = 50;
 
 /// Maximum number of (project_id, score) pairs in a single batch update call (#31).
@@ -1381,6 +1386,10 @@ impl ProjectRegistry {
     #[only_owner]
     pub fn compact_storage(env: Env, project_ids: Vec<u32>, tokens: Vec<Address>) -> u32 {
         require_current_state(&env);
+        let pair_count = (project_ids.len() as u64)
+            .saturating_mul(tokens.len() as u64);
+        if pair_count > MAX_COMPACT_STORAGE_PAIRS {
+            panic_with_error!(&env, RegistryError::CompactStorageLimitExceeded);
         if project_ids.len() > MAX_COMPACT_STORAGE_SIZE || tokens.len() > MAX_COMPACT_STORAGE_SIZE {
             panic_with_error!(&env, RegistryError::CompactStorageTooLarge);
         }
