@@ -150,13 +150,17 @@ pub enum CertificationStatus {
     Revoked = 3,
 }
 
-/// Lifecycle status of a project (#27).
+/// Lifecycle status of a project (#27, #896).
 ///
-/// `Pending` is set at creation and `Archived` via `archive_project`.
-/// `Active`, `Funded`, and `Completed` are set via `set_project_status`
-/// (admin/vault-callable) — this contract does not transition into them on
-/// its own; a cross-contract call from the vault on real funding events is
-/// tracked separately (#329).
+/// Valid transitions enforced by `set_project_status`:
+///   Pending  → Active | Cancelled
+///   Active   → Funded | Cancelled
+///   Funded   → Completed
+///
+/// `Funded` is also set automatically when cumulative vault investment
+/// reaches the project target. `Completed` is set automatically when
+/// `settle_project` runs. `Archived` is set via `archive_project` only.
+/// Any other (from, to) pair is rejected with `InvalidStatusTransition`.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
 #[repr(u32)]
@@ -166,6 +170,9 @@ pub enum ProjectStatus {
     Funded = 2,
     Completed = 3,
     Archived = 4,
+    /// Terminal cancellation state. Set via `set_project_status` from
+    /// `Pending` or `Active` only. Immutable once set.
+    Cancelled = 5,
 }
 
 #[contracttype]

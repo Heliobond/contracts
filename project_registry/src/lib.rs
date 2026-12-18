@@ -309,24 +309,29 @@ impl ProjectRegistry {
         require_current_state(&env);
         let mut project: ProjectData = storage::read_project(&env, project_id)
             .unwrap_or_else(|| panic_with_error!(&env, RegistryError::ProjectNotFound));
-        if project.status == types::ProjectStatus::Archived
-            || status == types::ProjectStatus::Archived
+        // Archived is managed exclusively by archive_project; Cancelled is terminal.
+        if matches!(
+            project.status,
+            types::ProjectStatus::Archived | types::ProjectStatus::Cancelled
+        ) || status == types::ProjectStatus::Archived
         {
             panic_with_error!(&env, RegistryError::InvalidStatusTransition);
         }
         if project.status == status {
             panic_with_error!(&env, RegistryError::ProjectStatusUnchanged);
         }
-        // Validate lifecycle transitions: Pending → Active → Funded → Completed (#767).
-        // Any other move is rejected.
+        // Explicit transition table (#896):
+        //   Pending  → Active | Cancelled
+        //   Active   → Funded | Cancelled
+        //   Funded   → Completed
+        // Every other (from, to) pair is rejected.
         let valid = matches!(
             (&project.status, &status),
             (types::ProjectStatus::Pending, types::ProjectStatus::Active)
+                | (types::ProjectStatus::Pending, types::ProjectStatus::Cancelled)
                 | (types::ProjectStatus::Active, types::ProjectStatus::Funded)
-                | (
-                    types::ProjectStatus::Funded,
-                    types::ProjectStatus::Completed
-                )
+                | (types::ProjectStatus::Active, types::ProjectStatus::Cancelled)
+                | (types::ProjectStatus::Funded, types::ProjectStatus::Completed)
         );
         if !valid {
             panic_with_error!(&env, RegistryError::InvalidStatusTransition);
