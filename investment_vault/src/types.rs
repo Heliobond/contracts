@@ -85,6 +85,8 @@ pub enum VaultError {
     MaxSupplyExceeded = 38,
     /// Attempted to fund a project owned by the vault's own admin (#14).
     SelfFundingNotAllowed = 39,
+    /// compact_storage project range exceeds MAX_COMPACT_STORAGE_PROJECTS.
+    CompactStorageLimitExceeded = 40,
 }
 
 #[contracttype]

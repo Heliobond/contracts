@@ -18,6 +18,11 @@ const BASE_RATE_BPS: u32 = 1_000;
 /// Maximum rate discount in basis points earned by a perfect-score project (5 %) (#129).
 const MAX_DISCOUNT_BPS: u32 = 500;
 const MAX_MULTISIG_SIGNERS: u32 = 10;
+/// Maximum allowed Cartesian-product size for `compact_storage`.
+/// The function loops over every (project_id, token) pair, so the work is
+/// O(project_ids.len() * tokens.len()).  This constant caps that product to
+/// keep CPU and ledger-read budgets predictable.
+const MAX_COMPACT_STORAGE_PAIRS: u64 = 20;
 const MAX_SCORE_HISTORY: u32 = 50;
 
 mod events;
@@ -957,6 +962,11 @@ impl ProjectRegistry {
     #[only_owner]
     pub fn compact_storage(env: Env, project_ids: Vec<u32>, tokens: Vec<Address>) -> u32 {
         require_current_state(&env);
+        let pair_count = (project_ids.len() as u64)
+            .saturating_mul(tokens.len() as u64);
+        if pair_count > MAX_COMPACT_STORAGE_PAIRS {
+            panic_with_error!(&env, RegistryError::CompactStorageLimitExceeded);
+        }
         let mut removed: u32 = 0;
         for pid in project_ids.iter() {
             for token in tokens.iter() {

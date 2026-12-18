@@ -76,6 +76,10 @@ const INSURANCE_PREMIUM_BPS: i128 = 50;
 /// bites once accumulated supply across many deposits approaches the cap.
 const MAX_HBS_SUPPLY: i128 = 10_000_000_000 * 10_000_000; // 10 billion shares
 const MAX_MULTISIG_SIGNERS: u32 = 10;
+/// Maximum number of projects iterated by `compact_storage`.
+/// The function loops over 1..=total_projects(), so this cap keeps CPU and
+/// ledger-read budgets predictable regardless of registry size.
+const MAX_COMPACT_STORAGE_PROJECTS: u32 = 100;
 const STATE_VERSION: u32 = 1;
 
 mod composability;
@@ -1825,6 +1829,9 @@ impl InvestmentVault {
         let registry = registry_interface::Client::new(&env, &registry_addr);
         let total = registry.total_projects();
 
+        if total > MAX_COMPACT_STORAGE_PROJECTS {
+            panic_with_error!(&env, VaultError::CompactStorageLimitExceeded);
+        }
         let mut removed: u32 = 0;
         for id in 1..=total {
             let key = VaultKey::ProjectInvestment(id);
