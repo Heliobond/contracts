@@ -99,6 +99,56 @@ const STATE_VERSION: u32 = 1;
 /// Overridable per-deployment via `set_max_investment_per_project`.
 const MAX_INVESTMENT_PER_PROJECT: i128 = 5_000_000 * 10_000_000;
 
+/// # Relationship between `MAX_DEPOSIT`, `MAX_HBS_SUPPLY`, and
+/// # `MAX_INVESTMENT_PER_PROJECT` (#886)
+///
+/// These three caps are independent knobs that together define the vault's
+/// capacity model. This block records the intended invariants so a future
+/// change to any one value can be validated against the others:
+///
+/// ## 1. Share-supply headroom (`MAX_HBS_SUPPLY > MAX_DEPOSIT`)
+///
+/// A single deposit mints at most ≈ MAX_DEPOSIT new shares (1-to-1 at vault
+/// inception, potentially less as the share price rises). MAX_HBS_SUPPLY is
+/// intentionally set 10× higher (10 bn vs 1 bn) so the per-depositor cap is
+/// never the binding constraint in practice; only cumulative vault growth
+/// across many depositors can hit the supply ceiling.
+///
+/// Invariant: `MAX_HBS_SUPPLY > MAX_DEPOSIT`
+/// Verified by the `cap_invariants` test module.
+///
+/// ## 2. Overflow safety (`MAX_DEPOSIT * MAX_SCORE` fits in i128)
+///
+/// Several code paths multiply a USDC amount by a score or bps value.
+/// The worst-case product at the deposit ceiling is:
+///   MAX_DEPOSIT (1e16) × MAX_SCORE (100) = 1e18
+/// i128::MAX ≈ 1.7 × 10^38, so there is roughly 20 orders of magnitude of
+/// headroom before any single-step multiplication on a capped deposit can
+/// overflow, even after accounting for YIELD_SCALE (1e18) multiplications in
+/// `claim_yield`.
+///
+/// Invariant: `MAX_DEPOSIT.checked_mul(MAX_SCORE as i128).is_some()`
+/// Verified by the `cap_invariants` test module.
+///
+/// ## 3. Deployment capacity (`MAX_INVESTMENT_PER_PROJECT` vs `MAX_DEPOSIT`)
+///
+/// MAX_INVESTMENT_PER_PROJECT (5 M USDC) is intentionally ~200× smaller than
+/// MAX_DEPOSIT (1 bn USDC). This is by design: a single large depositor should
+/// not be able to direct the entire vault into one project, so the per-project
+/// cap is a diversification constraint, not a throughput limit.
+///
+/// For the vault to be able to deploy all deposited funds, the number of active
+/// projects must satisfy:
+///   active_projects × MAX_INVESTMENT_PER_PROJECT ≥ total_vault_assets
+///
+/// At maximum vault utilisation (all depositors hit MAX_DEPOSIT with many
+/// depositors), the registry must therefore list enough projects.  This is an
+/// operational constraint on registry growth, not an overflow risk.
+///
+/// Invariant: `MAX_INVESTMENT_PER_PROJECT < MAX_DEPOSIT`
+/// Invariant: `MAX_INVESTMENT_PER_PROJECT > 0`
+/// Verified by the `cap_invariants` test module.
+
 /// Minimum deposit lock duration in seconds (#33).
 /// Depositors cannot withdraw within this window after their last deposit.
 /// Set to 1 day (86 400 s) to prevent flash-deposit-withdraw manipulation.
