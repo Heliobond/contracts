@@ -489,8 +489,13 @@ impl ProjectRegistry {
         HealthStatus {
             state_version: read_state_version(&env),
             is_paused,
-            total_projects,
             has_emergency_admin,
+            total_projects,
+            // Vault-specific fields — not applicable to the registry.
+            utilization_bps: 0,
+            reserve_shortfall: false,
+            expected_returns_cached: false,
+            registry_configured: false,
         }
     }
 

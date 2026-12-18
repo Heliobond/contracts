@@ -4036,3 +4036,18 @@ fn execute_timelock_unknown_op_entry_not_permanently_marked_after_panic() {
         "entry.executed must remain false after a panicking execute_timelock call"
     );
 }
+
+// ── Issue #905: shared HealthStatus — vault-specific fields are zero/false for registry ──
+
+/// Vault-specific fields in the shared HealthStatus are always zero/false from the registry.
+#[test]
+fn test_health_check_vault_fields_are_zero_for_registry() {
+    let (_env, _admin, _whitelister, client) = setup();
+    let status = client.health_check();
+
+    // These fields are only meaningful on the vault side.
+    assert_eq!(status.utilization_bps, 0, "utilization_bps should be 0 for registry");
+    assert!(!status.reserve_shortfall, "reserve_shortfall should be false for registry");
+    assert!(!status.expected_returns_cached, "expected_returns_cached should be false for registry");
+    assert!(!status.registry_configured, "registry_configured should be false for registry (not applicable)");
+}

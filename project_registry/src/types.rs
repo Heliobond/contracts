@@ -313,15 +313,6 @@ pub enum DataKey {
     AcceptedCollateral(Address),
 }
 
-/// Consolidated operational status for monitoring/health-check integrations (#77).
-///
-/// Bundles the getters an off-chain monitor would otherwise have to poll
-/// individually into a single call.
-#[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub struct HealthStatus {
-    pub state_version: u32,
-    pub is_paused: bool,
-    pub total_projects: u32,
-    pub has_emergency_admin: bool,
-}
+/// Re-exported from the shared `multisig` crate (#905).
+/// Both contracts surface the same type so monitoring tools need only one definition.
+pub use multisig::HealthStatus;

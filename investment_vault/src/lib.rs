@@ -744,11 +744,38 @@ impl InvestmentVault {
             .instance()
             .get::<_, Address>(&VaultKey::EmergencyAdmin)
             .is_some();
+
+        // Check for reserve shortfall: raw USDC balance < insurance-fund reserve.
+        let raw_liquid = liquid_usdc(&env);
+        let insurance_reserve: i128 = env
+            .storage()
+            .persistent()
+            .get(&VaultKey::InsuranceFund)
+            .unwrap_or(0);
+        let reserve_shortfall = raw_liquid < insurance_reserve;
+
+        // True when a stale CachedExpectedReturns entry exists.
+        let expected_returns_cached: bool = env
+            .storage()
+            .instance()
+            .has(&VaultKey::CachedExpectedReturns);
+
+        // True when a registry address has been configured.
+        let registry_configured: bool = env
+            .storage()
+            .instance()
+            .has(&VaultKey::Registry);
+
         HealthStatus {
             state_version: read_state_version(&env),
             is_paused,
-            utilization_bps: Self::get_utilization_bps(env.clone()),
             has_emergency_admin,
+            utilization_bps: Self::get_utilization_bps(env.clone()),
+            reserve_shortfall,
+            expected_returns_cached,
+            registry_configured,
+            // Registry-specific field — not applicable to the vault.
+            total_projects: 0,
         }
     }
 
