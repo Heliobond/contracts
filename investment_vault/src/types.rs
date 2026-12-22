@@ -79,12 +79,18 @@ pub enum VaultError {
     RegistryPaused = 35,
     /// Withdrawal requested too soon after deposit.
     DepositLocked = 36,
+    /// Deposits are paused via the per-operation pause switch (#945).
+    DepositsPaused = 37,
+    /// Withdrawals are paused via the per-operation pause switch (#945).
+    WithdrawalsPaused = 38,
     /// Caller is neither the owner nor the configured emergency admin.
     NotEmergencyAdmin = 37,
     /// Deposit would push total HBS share supply above MAX_HBS_SUPPLY.
     MaxSupplyExceeded = 38,
     /// Attempted to fund a project owned by the vault's own admin (#14).
     SelfFundingNotAllowed = 39,
+    /// compact_storage project range exceeds MAX_COMPACT_STORAGE_PROJECTS.
+    CompactStorageLimitExceeded = 40,
     /// A batch funding request contains duplicate project IDs (#188).
     DuplicateProjectId = 40,
     /// batch_deposit received an empty investor list (#178).
@@ -101,6 +107,14 @@ pub enum VaultError {
     /// complete_bridge_transfer's decoded payload targets a chain other than
     /// Stellar (#454).
     BridgeWrongTargetChain = 46,
+    /// Bridge payload is shorter than the minimum valid length (#761).
+    BridgePayloadTooShort = 66,
+    /// Bridge payload prefix does not match the expected magic bytes (#761).
+    BridgePayloadBadPrefix = 67,
+    /// Bridge payload contains an invalid recipient address (#761).
+    BridgeBadRecipient = 68,
+    /// Bridge payload length differs from the versioned wire format.
+    BridgePayloadInvalidLength = 71,
     /// batch_fund_projects received an empty fundings list (#445).
     EmptyBatchFunding = 47,
     /// A batch deposit or fund-projects request exceeds the configured maximum
@@ -122,8 +136,10 @@ pub enum VaultError {
     NegativeMaxTransactionAmount = 55,
     /// get_compliance_event: no event exists for the requested sequence number (#402).
     ComplianceEventNotFound = 56,
+    /// Multisig is enabled; use the _with_approvals/_approved variant instead (#764).
+    MultisigEnabledUseApprovedVariant = 57,
     /// get_latest_snapshot: no reporting snapshot has been taken yet (#402).
-    NoSnapshotTaken = 57,
+    NoSnapshotTaken = 69,
     /// transfer_ownership: no owner is currently set on the contract (#402).
     OwnerNotSet = 58,
     /// transfer_carbon_credits: from and to must be different addresses —
@@ -137,6 +153,22 @@ pub enum VaultError {
     /// settle_project: the registry does not report the project as mature
     /// yet (or it has no maturity date) (#631).
     ProjectNotMature = 61,
+    /// `claim_insurance` for a project the vault has not settled with an
+    /// impairment, e.g. an unknown, still-active or fully repaid project (#700).
+    ProjectNotImpaired = 62,
+    /// `claim_insurance` amount exceeds the project's recorded impairment (#700).
+    ClaimExceedsImpairment = 63,
+    /// Deposit deadline has passed (#743).
+    DeadlineExpired = 64,
+    /// Deposit would mint zero shares due to rounding (#744).
+    ZeroShares = 65,
+    /// record_compliance_event's `event_type` or `data` exceeds MAX_COMPLIANCE_FIELD_LEN (#718).
+    ComplianceFieldTooLong = 70,
+    /// bridge_mint amount exceeds the configured per-transaction cap (#1102).
+    BridgeMintExceedsLimit = 72,
+    /// claim(): QueuedLiabilities would underflow below zero, indicating
+    /// storage corruption or an external edit (#1098).
+    LiabilitiesUnderflow = 73,
 }
 
 #[contracttype]
@@ -152,6 +184,10 @@ pub enum VaultKey {
     YieldPerShareAccum,
     /// Per-shareholder checkpoint: yield-per-share value at last claim (#125).
     YieldDebt(Address),
+    /// Total USDC received as yield but not yet claimed (#738).
+    /// Excluded from total_assets to prevent double-counting (yield is both
+    /// claimable via claim_yield AND would otherwise inflate NAV).
+    UnclaimedYield,
     /// Insurance fund USDC balance (#135).
     InsuranceFund,
     /// Whether a project default claim has been paid out (#135).
@@ -178,6 +214,8 @@ pub enum VaultKey {
     Bridge,
     /// Flash loan fee in basis points.
     FlashLoanFee,
+    /// Locks vault operations while flash-loan USDC is outstanding.
+    FlashLoanActive,
     /// Carbon credit oracle contract address.
     CarbonOracle,
     /// Carbon credit price in USD micro-units.
@@ -198,6 +236,25 @@ pub enum VaultKey {
     MultiSigThreshold,
     /// Circuit breaker pause state.
     Paused,
+    /// Per-operation deposit pause switch (#945).
+    DepositsPaused,
+    /// Per-operation withdrawal pause switch (#945).
+    WithdrawalsPaused,
+    /// Ledger timestamp when deposits were paused; used for PAUSE_MAX_DURATION_SECONDS (#945).
+    DepositsPauseStart,
+    /// Ledger timestamp when withdrawals were paused; used for PAUSE_MAX_DURATION_SECONDS (#945).
+    WithdrawalsPauseStart,
+    /// Last deposit ledger sequence per address.
+    /// Tracks who paused the contract: "owner" or "emergency" (#763).
+    PausedBy,
+    /// Deposits paused flag (#750).
+    DepositsPaused,
+    /// Deposits paused expiry timestamp (#750).
+    DepositsPausedUntil,
+    /// Withdrawals paused flag (#750).
+    WithdrawalsPaused,
+    /// Withdrawals paused expiry timestamp (#750).
+    WithdrawalsPausedUntil,
     /// Last deposit ledger *timestamp* per address; drives the MIN_LOCK_PERIOD
     /// deposit lock (#33).
     LastDeposit(Address),
@@ -238,6 +295,8 @@ pub enum VaultKey {
     /// Deducted from `total_assets` so burned-but-unpaid shares don't inflate
     /// the share price for remaining holders.
     QueuedLiabilities,
+    /// Per-transaction HBS mint cap for bridge_mint (0 = no limit) (#1102).
+    MaxBridgeMintAmount,
 }
 
 /// Container for wormhole bridge data keys.
@@ -263,6 +322,23 @@ pub struct ComplianceEventData {
     pub timestamp: u64,
     pub event_type: String,
     pub data: String,
+}
+
+/// Paged compliance-event result exposing a continuation sequence and retention
+/// bounds so clients can traverse sparse, pruned event logs without looping or
+/// dropping retained entries (#1053).
+#[contracttype]
+pub struct ComplianceEventPage {
+    /// Events found in the scanned window.
+    pub events: Vec<ComplianceEventData>,
+    /// Next sequence number to pass as `from` to continue pagination.
+    /// Equal to `retention_end + 1` when the scan has reached the newest event.
+    pub next_seq: u64,
+    /// Oldest sequence number currently retained in storage (pruned entries
+    /// below this are gone; callers should start no earlier).
+    pub retention_start: u64,
+    /// Newest sequence number recorded so far; the upper bound for pagination.
+    pub retention_end: u64,
 }
 
 /// A periodic snapshot of the vault's key metrics for regulatory reporting.
@@ -299,17 +375,9 @@ pub struct HBSTokenInfo {
 }
 
 /// Consolidated operational status for monitoring/health-check integrations (#77).
-///
-/// Bundles the getters an off-chain monitor would otherwise have to poll
-/// individually into a single call.
-#[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub struct HealthStatus {
-    pub state_version: u32,
-    pub is_paused: bool,
-    pub utilization_bps: u32,
-    pub has_emergency_admin: bool,
-}
+/// Re-exported from the shared `multisig` crate (#905).
+/// Both contracts surface the same type so monitoring tools need only one definition.
+pub use multisig::HealthStatus;
 
 /// A pending withdrawal claim created when vault liquidity is insufficient (#3).
 /// Shares are burned immediately at enqueue; this records the fixed USDC owed.

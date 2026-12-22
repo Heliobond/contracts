@@ -38,9 +38,16 @@
 //! - receive_yield(): amount * YIELD_SCALE / total_shares (checked)
 //!
 use soroban_sdk::{
-    contract, contractimpl, panic_with_error, Address, Bytes, BytesN, Env, MuxedAddress, String,
-    Vec,
+    contract, contractimpl, contractmeta, panic_with_error, Address, Bytes, BytesN, Env,
+    MuxedAddress, String, Vec,
 };
+
+// Build metadata per SEP-55 (#751).
+contractmeta!(
+    key = "source_repo",
+    val = "https://github.com/Heliobond/contracts"
+);
+contractmeta!(key = "contract_name", val = "investment_vault");
 use stellar_access::ownable::{
     get_owner, set_owner, transfer_ownership as ownable_transfer_ownership, Ownable,
 };
@@ -85,12 +92,66 @@ const MAX_SCORE: u32 = 100;
 /// bites once accumulated supply across many deposits approaches the cap.
 const MAX_HBS_SUPPLY: i128 = 10_000_000_000 * 10_000_000; // 10 billion shares
 const MAX_MULTISIG_SIGNERS: u32 = 10;
+/// Maximum number of projects iterated by `compact_storage`.
+/// The function loops over 1..=total_projects(), so this cap keeps CPU and
+/// ledger-read budgets predictable regardless of registry size.
+const MAX_COMPACT_STORAGE_PROJECTS: u32 = 100;
 const STATE_VERSION: u32 = 1;
 
 /// Default per-project investment cap: 5 million USDC (7 decimals) (#32).
 /// Prevents over-concentration of vault funds in a single project.
 /// Overridable per-deployment via `set_max_investment_per_project`.
 const MAX_INVESTMENT_PER_PROJECT: i128 = 5_000_000 * 10_000_000;
+
+/// # Relationship between `MAX_DEPOSIT`, `MAX_HBS_SUPPLY`, and
+/// # `MAX_INVESTMENT_PER_PROJECT` (#886)
+///
+/// These three caps are independent knobs that together define the vault's
+/// capacity model. This block records the intended invariants so a future
+/// change to any one value can be validated against the others:
+///
+/// ## 1. Share-supply headroom (`MAX_HBS_SUPPLY > MAX_DEPOSIT`)
+///
+/// A single deposit mints at most ≈ MAX_DEPOSIT new shares (1-to-1 at vault
+/// inception, potentially less as the share price rises). MAX_HBS_SUPPLY is
+/// intentionally set 10× higher (10 bn vs 1 bn) so the per-depositor cap is
+/// never the binding constraint in practice; only cumulative vault growth
+/// across many depositors can hit the supply ceiling.
+///
+/// Invariant: `MAX_HBS_SUPPLY > MAX_DEPOSIT`
+/// Verified by the `cap_invariants` test module.
+///
+/// ## 2. Overflow safety (`MAX_DEPOSIT * MAX_SCORE` fits in i128)
+///
+/// Several code paths multiply a USDC amount by a score or bps value.
+/// The worst-case product at the deposit ceiling is:
+///   MAX_DEPOSIT (1e16) × MAX_SCORE (100) = 1e18
+/// i128::MAX ≈ 1.7 × 10^38, so there is roughly 20 orders of magnitude of
+/// headroom before any single-step multiplication on a capped deposit can
+/// overflow, even after accounting for YIELD_SCALE (1e18) multiplications in
+/// `claim_yield`.
+///
+/// Invariant: `MAX_DEPOSIT.checked_mul(MAX_SCORE as i128).is_some()`
+/// Verified by the `cap_invariants` test module.
+///
+/// ## 3. Deployment capacity (`MAX_INVESTMENT_PER_PROJECT` vs `MAX_DEPOSIT`)
+///
+/// MAX_INVESTMENT_PER_PROJECT (5 M USDC) is intentionally ~200× smaller than
+/// MAX_DEPOSIT (1 bn USDC). This is by design: a single large depositor should
+/// not be able to direct the entire vault into one project, so the per-project
+/// cap is a diversification constraint, not a throughput limit.
+///
+/// For the vault to be able to deploy all deposited funds, the number of active
+/// projects must satisfy:
+///   active_projects × MAX_INVESTMENT_PER_PROJECT ≥ total_vault_assets
+///
+/// At maximum vault utilisation (all depositors hit MAX_DEPOSIT with many
+/// depositors), the registry must therefore list enough projects.  This is an
+/// operational constraint on registry growth, not an overflow risk.
+///
+/// Invariant: `MAX_INVESTMENT_PER_PROJECT < MAX_DEPOSIT`
+/// Invariant: `MAX_INVESTMENT_PER_PROJECT > 0`
+/// Verified by the `cap_invariants` test module.
 
 /// Minimum deposit lock duration in seconds (#33).
 /// Depositors cannot withdraw within this window after their last deposit.
@@ -108,6 +169,10 @@ const TTL_EXTEND_THRESHOLD_LEDGERS: u32 = 518_400;
 /// At 5 s/ledger this equals ~1 year (6 312 000 ledgers).
 const TTL_EXTEND_TO_LEDGERS: u32 = 6_312_000;
 
+/// Maximum duration a pause lasts before auto-expiring (#750).
+/// Owner must renew to extend. 24 hours in seconds.
+const PAUSE_MAX_DURATION_SECONDS: u64 = 86_400;
+
 mod composability;
 mod events;
 mod logic;
@@ -120,8 +185,9 @@ mod registry_interface {
 }
 
 pub use types::{
-    CarbonCreditCalculation, ComplianceEventData, HBSTokenInfo, HealthStatus, PortfolioInfo,
-    ProjectPosition, QueuedClaim, RegulatoryReport, ReportingSnapshotData, VaultError, VaultKey,
+    CarbonCreditCalculation, ComplianceEventData, ComplianceEventPage, HBSTokenInfo, HealthStatus,
+    PortfolioInfo, ProjectPosition, QueuedClaim, RegulatoryReport, ReportingSnapshotData,
+    VaultError, VaultKey,
 };
 pub use wormhole::{BridgeDataKey, BridgeTransferPayload};
 
@@ -134,9 +200,44 @@ pub trait WormholeCore {
     fn publish_message(env: Env, consistency_level: u32, payload: Bytes) -> u64;
 }
 
-/// Interface for flash loan receiver contracts.
+/// Interface that a borrower contract must implement to receive a flash loan.
+///
+/// When a flash loan is initiated via the vault's `flash_loan` entry point, the
+/// vault transfers `amount` tokens to the receiver, then immediately invokes
+/// `flash_loan_callback` on it.  The receiver is expected to use the borrowed
+/// funds within that same transaction and return them together with the fee
+/// before the callback returns.
+///
+/// # Callback contract
+///
+/// 1. The vault calls `flash_loan_callback` with the borrowed `amount`, the
+///    `fee` that must be repaid on top, and the opaque `data` blob that the
+///    original caller supplied to `flash_loan`.
+/// 2. Inside the callback the receiver **must** approve and transfer
+///    `amount + fee` tokens back to `vault` before returning.
+/// 3. Return `true` to signal successful repayment.  Return `false` (or allow
+///    the call to trap/panic) to signal failure — the vault will treat a `false`
+///    return as an error and revert the entire transaction, so no tokens are
+///    lost.
+///
+/// # Arguments
+///
+/// * `initiator` – the address that originally called `flash_loan`; useful for
+///   access-control checks inside the receiver.
+/// * `vault`     – the vault contract address; the receiver must send
+///   `amount + fee` back to this address.
+/// * `amount`    – the number of tokens borrowed (excluding the fee).
+/// * `fee`       – the fee charged by the vault; the total repayment is
+///   `amount + fee`.
+/// * `data`      – arbitrary caller-supplied bytes forwarded unchanged from the
+///   original `flash_loan` call; can be used to pass context to the receiver.
 #[soroban_sdk::contractclient(name = "FlashLoanReceiverClient")]
 pub trait FlashLoanReceiver {
+    /// Execute the receiver's logic with the borrowed funds and repay the loan.
+    ///
+    /// Returns `true` on success (repayment transferred).  Any return value
+    /// other than `true`, or a panic/trap, causes the vault to abort the
+    /// flash-loan transaction.
     fn flash_loan_callback(
         env: Env,
         initiator: Address,
@@ -179,6 +280,8 @@ pub const CONTRACT_VERSION: &str = "1.0.0";
 /// State schema version for this contract build. Increment when a migration is required.
 
 #[contract]
+/// Build metadata per SEP-55 (#751). Enables on-chain verification that
+/// a deployed WASM came from this repository's source code.
 pub struct InvestmentVault;
 
 #[contractimpl]
@@ -294,7 +397,7 @@ impl InvestmentVault {
         require_admin_approval(&env, approvals);
         let mut seen = Vec::new(&env);
         for funding in fundings.iter() {
-            if seen.contains(&funding.0) {
+            if seen.contains(funding.0) {
                 panic_with_error!(&env, VaultError::DuplicateProjectId);
             }
             seen.push_back(funding.0);
@@ -311,7 +414,19 @@ impl InvestmentVault {
     /// Projects funded before this feature was deployed fall back to the static formula
     /// (`investment * score_rate`) so no previously-funded project loses its contribution.
     pub fn get_expected_returns(env: Env) -> i128 {
-        let registry_addr: Address = env.storage().instance().get(&VaultKey::Registry).unwrap();
+        // Use cached accumulator to avoid looping through all projects (#746).
+        // The accumulator is updated incrementally on fund/settle/score changes.
+        // Fall back to the full loop only if the cache is uninitialized.
+        let cached: Option<i128> = env
+            .storage()
+            .persistent()
+            .get(&VaultKey::CachedExpectedReturns);
+        if let Some(expected) = cached {
+            return expected;
+        }
+
+        // Fallback: full computation (first call or after cache invalidation).
+        let registry_addr: Address = storage::read_registry(&env);
         let registry = registry_interface::Client::new(&env, &registry_addr);
         let total_projects = registry.total_projects();
         let now = env.ledger().timestamp();
@@ -344,31 +459,33 @@ impl InvestmentVault {
             }
         }
 
+        // Cache the result for subsequent calls.
+        env.storage()
+            .persistent()
+            .set(&VaultKey::CachedExpectedReturns, &expected);
         expected
     }
 
     /// Return the vault's net asset value (NAV) by recomputing from on-chain
     /// state on every call (e.g., liquid USDC + investments + expected returns).
+    /// #741 — Pure read: no longer writes CachedTotalAssets (that cache is
+    /// updated only in mutating paths like deposit/withdraw/claim).
     pub fn total_assets(env: Env) -> i128 {
-        let total = read_total_assets(&env);
-
-        env.storage()
-            .instance()
-            .set(&VaultKey::CachedTotalAssets, &total);
-        total
+        read_total_assets(&env)
     }
 
     /// Convert a USDC amount to vault shares at the current NAV (ERC-4626 formula).
-    /// Returns `usdc_amount` 1:1 when the vault is empty (first deposit).
+    /// Uses virtual shares offset to prevent donation-based share inflation (#744).
     pub fn convert_to_shares(env: Env, usdc_amount: i128) -> i128 {
         require_current_state(&env);
-        let total_assets = Self::total_assets(env.clone());
+        let total_assets = read_total_assets(&env);
         let total_shares = Base::total_supply(&env);
-        if total_shares == 0 || total_assets == 0 {
-            // 1:1 mint when vault is empty (#111)
+        let virtual_shares = total_shares + VIRTUAL_SHARES_OFFSET;
+        let virtual_assets = total_assets + VIRTUAL_SHARES_OFFSET;
+        if virtual_shares == virtual_assets || virtual_shares <= 0 || virtual_assets <= 0 {
             usdc_amount
         } else {
-            usdc_amount * total_shares / total_assets
+            usdc_amount * virtual_shares / virtual_assets
         }
     }
 
@@ -376,7 +493,7 @@ impl InvestmentVault {
     /// Returns 0 when the vault is empty (no shares outstanding).
     pub fn convert_to_assets(env: Env, shares_amount: i128) -> i128 {
         require_current_state(&env);
-        let total_assets = Self::total_assets(env.clone());
+        let total_assets = read_total_assets(&env);
         let total_shares = Base::total_supply(&env);
         if total_shares == 0 || total_assets == 0 {
             // No assets to redeem when vault is empty (#111)
@@ -410,7 +527,9 @@ impl InvestmentVault {
     /// Panics with the same errors `deposit` would (non-positive, below
     /// minimum, above maximum, max-transaction cap, supply cap, paused).
     pub fn preview_deposit(env: Env, usdc_amount: i128) -> i128 {
-        require_not_paused(&env);
+        if Self::is_deposits_paused(env.clone()) {
+            panic_with_error!(&env, VaultError::Paused);
+        }
         require_current_state(&env);
         validate_deposit_amount(&env, usdc_amount);
         let (_, _, investable) = deposit_breakdown(&env, usdc_amount);
@@ -424,10 +543,9 @@ impl InvestmentVault {
     /// What `withdraw(_, shares_amount, 0)` would do right now:
     /// `(usdc_now, usdc_queued)` — paid immediately, or burned and enqueued
     /// for `claim()` when liquid USDC is short. Exactly one of the two is
-    /// non-zero. Panics with `WithdrawalExceedsLimit` if the graduated
-    /// utilization limit (#45) would reject it, and with the same amount
-    /// errors as `withdraw`. The per-account deposit lock is not checked here;
-    /// see `max_withdraw`.
+    /// non-zero. #747: when utilization exceeds the tier limit, the entire
+    /// withdrawal is queued rather than rejected. The per-account deposit lock
+    /// is not checked here; see `max_withdraw`.
     pub fn preview_withdraw(env: Env, shares_amount: i128) -> (i128, i128) {
         require_not_paused(&env);
         require_current_state(&env);
@@ -440,10 +558,9 @@ impl InvestmentVault {
         let usdc = assets_for_shares(&env, shares_amount);
         check_max_transaction_amount(&env, usdc);
         let liquid = liquid_usdc(&env);
-        if usdc > withdraw_tier_limit(liquid, Self::get_utilization_bps(env.clone())) {
-            panic_with_error!(&env, VaultError::WithdrawalExceedsLimit);
-        }
-        if usdc > liquid {
+        let utilization_bps = Self::get_utilization_bps(env.clone());
+        let max_withdraw = withdraw_tier_limit(liquid, utilization_bps);
+        if usdc > max_withdraw || usdc > liquid {
             (0, usdc)
         } else {
             (usdc, 0)
@@ -457,7 +574,7 @@ impl InvestmentVault {
     /// the minimum withdrawal.
     pub fn max_withdraw(env: Env, account: Address) -> i128 {
         require_current_state(&env);
-        if vault_paused(&env) || is_deposit_locked(&env, &account) {
+        if Self::is_withdrawals_paused(env.clone()) || is_deposit_locked(&env, &account) {
             return 0;
         }
         let shares = Base::balance(&env, &account);
@@ -465,7 +582,10 @@ impl InvestmentVault {
             return 0;
         }
         let mut max = assets_for_shares(&env, shares);
-        let limit = withdraw_tier_limit(liquid_usdc(&env), Self::get_utilization_bps(env.clone()));
+        let limit = withdraw_tier_limit(
+            claimable_liquidity(&env),
+            Self::get_utilization_bps(env.clone()),
+        );
         if max > limit {
             max = limit;
         }
@@ -485,7 +605,7 @@ impl InvestmentVault {
     /// `MaxSupplyExceeded`.
     pub fn max_deposit(env: Env, _account: Address) -> i128 {
         require_current_state(&env);
-        if vault_paused(&env) {
+        if Self::is_deposits_paused(env.clone()) {
             return 0;
         }
         let mut max = MAX_DEPOSIT;
@@ -523,9 +643,25 @@ impl InvestmentVault {
     /// The remaining investable amount is converted to shares at the current NAV.
     pub fn deposit(env: Env, from: Address, usdc_amount: i128) -> i128 {
         require_not_paused(&env);
+        require_deposits_not_paused(&env);
+    pub fn deposit(
+        env: Env,
+        from: Address,
+        usdc_amount: i128,
+        min_shares_out: i128,
+        deadline: u64,
+    ) -> i128 {
+        if Self::is_deposits_paused(env.clone()) {
+            panic_with_error!(&env, VaultError::Paused);
+        }
         require_current_state(&env);
         from.require_auth();
         validate_deposit_amount(&env, usdc_amount);
+
+        // Enforce deadline: reject if current ledger timestamp is past the deadline (#743).
+        if deadline > 0 && env.ledger().timestamp() > deadline {
+            panic_with_error!(&env, VaultError::DeadlineExpired);
+        }
 
         // Insurance premium (#135) and management / volume-tier fee (#7, #39)
         // are deducted before share calculation. Shared with preview_deposit
@@ -534,13 +670,28 @@ impl InvestmentVault {
 
         let shares = Self::convert_to_shares(env.clone(), investable);
 
+        // Enforce slippage bound: reject if shares minted would be below the minimum (#743).
+        if min_shares_out > 0 && shares < min_shares_out {
+            panic_with_error!(&env, VaultError::SlippageLimitExceeded);
+        }
+
+        // Reject zero-share deposits to prevent rounding-based exploitation (#744).
+        if shares <= 0 {
+            panic_with_error!(&env, VaultError::ZeroShares);
+        }
+
         // Enforce the max HBS supply cap before any transfers (#20).
         let total_shares = Base::total_supply(&env);
         if total_shares + shares > MAX_HBS_SUPPLY {
             panic_with_error!(&env, VaultError::MaxSupplyExceeded);
         }
 
-        let usdc_sac: Address = env.storage().instance().get(&VaultKey::UsdcSac).unwrap();
+        // #736 — settle the depositor's YieldDebt before minting new shares
+        // so they can only claim yield accrued after this deposit, not yield
+        // that was already earned by earlier holders.
+        settle_yield_debt(&env, &from);
+
+        let usdc_sac: Address = storage::read_usdc_sac(&env);
         let token = soroban_sdk::token::TokenClient::new(&env, &usdc_sac);
         token.transfer(&from, env.current_contract_address(), &usdc_amount);
 
@@ -566,22 +717,12 @@ impl InvestmentVault {
 
         // Track cumulative deposits for portfolio analytics; TTL is extended on
         // every deposit and portfolio read (#132, #388).
-        let prev_dep: i128 = env
-            .storage()
-            .persistent()
-            .get(&VaultKey::TotalDeposited(from.clone()))
-            .unwrap_or(0);
-        let key = VaultKey::TotalDeposited(from.clone());
-        env.storage()
-            .persistent()
-            .set(&key, &(prev_dep + usdc_amount));
-        env.storage().persistent().extend_ttl(
-            &key,
-            TTL_EXTEND_THRESHOLD_LEDGERS,
-            TTL_EXTEND_TO_LEDGERS,
-        ); // Add rent check/extend
+        let prev_dep = storage::read_total_deposited(&env, from.clone()).unwrap_or(0);
+        storage::write_total_deposited(&env, from.clone(), prev_dep + usdc_amount);
 
-        // Update cached total assets: liquid increases by full usdc_amount (#81, #85)
+        // Update cached total assets: only the investable amount stays in the
+        // vault — the fee was already transferred to the fee recipient and the
+        // premium is reserved for the insurance fund (#742).
         let cached_ta: i128 = env
             .storage()
             .instance()
@@ -589,7 +730,7 @@ impl InvestmentVault {
             .unwrap_or(0);
         env.storage()
             .instance()
-            .set(&VaultKey::CachedTotalAssets, &(cached_ta + usdc_amount));
+            .set(&VaultKey::CachedTotalAssets, &(cached_ta + investable));
 
         Base::mint(&env, &from, shares);
         lock_deposit(&env, &from);
@@ -614,7 +755,13 @@ impl InvestmentVault {
         }
         let mut minted = Vec::new(&env);
         for deposit in deposits.iter() {
-            minted.push_back(Self::deposit(env.clone(), deposit.0, deposit.1));
+            minted.push_back(Self::deposit(
+                env.clone(),
+                deposit.0,
+                deposit.1,
+                0,
+                u64::MAX,
+            ));
         }
         minted
     }
@@ -629,7 +776,7 @@ impl InvestmentVault {
             .persistent()
             .get(&VaultKey::TotalInvestments)
             .unwrap_or(0);
-        let usdc_sac: Address = env.storage().instance().get(&VaultKey::UsdcSac).unwrap();
+        let usdc_sac: Address = storage::read_usdc_sac(&env);
         let liquid = soroban_sdk::token::TokenClient::new(&env, &usdc_sac)
             .balance(&env.current_contract_address());
         let total_actual = liquid + total_investments;
@@ -645,21 +792,44 @@ impl InvestmentVault {
     /// emergency admin is configured into a single call, so monitoring/alerting
     /// integrations don't need to poll each getter separately.
     pub fn health_check(env: Env) -> HealthStatus {
-        let is_paused: bool = env
-            .storage()
-            .instance()
-            .get(&VaultKey::Paused)
-            .unwrap_or(false);
+        let is_paused = Self::is_paused(env.clone());
         let has_emergency_admin: bool = env
             .storage()
             .instance()
             .get::<_, Address>(&VaultKey::EmergencyAdmin)
             .is_some();
+
+        // Check for reserve shortfall: raw USDC balance < insurance-fund reserve.
+        let raw_liquid = liquid_usdc(&env);
+        let insurance_reserve: i128 = env
+            .storage()
+            .persistent()
+            .get(&VaultKey::InsuranceFund)
+            .unwrap_or(0);
+        let reserve_shortfall = raw_liquid < insurance_reserve;
+
+        // True when a stale CachedExpectedReturns entry exists.
+        let expected_returns_cached: bool = env
+            .storage()
+            .instance()
+            .has(&VaultKey::CachedExpectedReturns);
+
+        // True when a registry address has been configured.
+        let registry_configured: bool = env
+            .storage()
+            .instance()
+            .has(&VaultKey::Registry);
+
         HealthStatus {
             state_version: read_state_version(&env),
             is_paused,
-            utilization_bps: Self::get_utilization_bps(env.clone()),
             has_emergency_admin,
+            utilization_bps: Self::get_utilization_bps(env.clone()),
+            reserve_shortfall,
+            expected_returns_cached,
+            registry_configured,
+            // Registry-specific field — not applicable to the vault.
+            total_projects: 0,
         }
     }
 
@@ -671,6 +841,10 @@ impl InvestmentVault {
     /// in FIFO order — call `claim()` once liquidity is restored.
     pub fn withdraw(env: Env, from: Address, shares_amount: i128, min_usdc_return: i128) -> i128 {
         require_not_paused(&env);
+        require_withdrawals_not_paused(&env);
+        if Self::is_withdrawals_paused(env.clone()) {
+            panic_with_error!(&env, VaultError::Paused);
+        }
         require_current_state(&env);
         check_deposit_lock(&env, &from);
         // Note: from.require_auth() is called inside Base::burn
@@ -684,9 +858,8 @@ impl InvestmentVault {
         let usdc_returned = Self::convert_to_assets(env.clone(), shares_amount);
         check_max_transaction_amount(&env, usdc_returned);
 
-        let usdc_sac: Address = env.storage().instance().get(&VaultKey::UsdcSac).unwrap();
-        let liquid = soroban_sdk::token::TokenClient::new(&env, &usdc_sac)
-            .balance(&env.current_contract_address());
+        let usdc_sac = storage::read_usdc_sac(&env);
+        let liquid = claimable_liquidity(&env);
 
         // Graduated withdrawal limit based on vault utilization (#45).
         // Protects remaining investors from bank-run scenarios when most USDC is deployed.
@@ -695,11 +868,49 @@ impl InvestmentVault {
         if utilization_bps >= UTIL_WARN_BPS {
             events::utilization_warning(&env, utilization_bps);
         }
-        if usdc_returned > max_withdraw {
-            panic_with_error!(&env, VaultError::WithdrawalExceedsLimit);
-        }
         if usdc_returned < min_usdc_return {
             panic_with_error!(&env, VaultError::SlippageLimitExceeded);
+        }
+
+        // #747: When utilization is high and the withdrawal exceeds the tier
+        // limit, queue the excess instead of reverting. The tier limit applies
+        // to the immediately-paid portion; anything beyond is enqueued for
+        // claim() when liquidity is restored. This makes the redemption queue
+        // reachable at all utilization levels, not just below 50%.
+        if usdc_returned > max_withdraw {
+            // Queue the entire withdrawal: burn shares and enqueue a FIFO claim.
+            Base::burn(&env, &from, shares_amount);
+            let tail: u64 = env
+                .storage()
+                .persistent()
+                .get(&VaultKey::QueueTail)
+                .unwrap_or(0);
+            env.storage().persistent().set(
+                &VaultKey::QueueEntry(tail),
+                &QueuedClaim {
+                    from: from.clone(),
+                    usdc_owed: usdc_returned,
+                },
+            );
+            env.storage()
+                .persistent()
+                .set(&VaultKey::QueueTail, &(tail + 1));
+
+            // Record the liability so NAV (and the share price of remaining
+            // holders) is unchanged by this burn (#613).
+            let liabilities = queued_liabilities(&env) + usdc_returned;
+            set_queued_liabilities(&env, liabilities);
+            let cached_ta: i128 = env
+                .storage()
+                .instance()
+                .get(&VaultKey::CachedTotalAssets)
+                .unwrap_or(0);
+            env.storage()
+                .instance()
+                .set(&VaultKey::CachedTotalAssets, &(cached_ta - usdc_returned));
+
+            events::withdraw_queued(&env, &from, shares_amount, usdc_returned, liabilities);
+            return 0;
         }
 
         if usdc_returned > liquid {
@@ -785,9 +996,10 @@ impl InvestmentVault {
             return 0; // queue is empty
         }
 
-        let usdc_sac: Address = env.storage().instance().get(&VaultKey::UsdcSac).unwrap();
-        let mut liquid = soroban_sdk::token::TokenClient::new(&env, &usdc_sac)
-            .balance(&env.current_contract_address());
+        let usdc_sac: Address = storage::read_usdc_sac(&env);
+        // Use claimable_liquidity to reserve insurance fund and outstanding
+        // yield from the settlement pool (#762).
+        let mut liquid = claimable_liquidity(&env);
         let mut total_paid: i128 = 0;
         let mut idx = head;
 
@@ -809,7 +1021,11 @@ impl InvestmentVault {
             liquid -= entry.usdc_owed;
             total_paid += entry.usdc_owed;
             idx += 1;
-            let liabilities = queued_liabilities(&env) - entry.usdc_owed;
+            let current_liabilities = queued_liabilities(&env);
+            if current_liabilities < entry.usdc_owed {
+                panic_with_error!(&env, VaultError::LiabilitiesUnderflow);
+            }
+            let liabilities = current_liabilities - entry.usdc_owed;
             set_queued_liabilities(&env, liabilities);
 
             soroban_sdk::token::TokenClient::new(&env, &usdc_sac).transfer(
@@ -900,7 +1116,7 @@ impl InvestmentVault {
             .persistent()
             .set(&VaultKey::YieldDebt(from.clone()), &accum);
 
-        let usdc_sac: Address = env.storage().instance().get(&VaultKey::UsdcSac).unwrap();
+        let usdc_sac: Address = storage::read_usdc_sac(&env);
         let liquid = soroban_sdk::token::TokenClient::new(&env, &usdc_sac)
             .balance(&env.current_contract_address());
         if claimable > liquid {
@@ -922,6 +1138,16 @@ impl InvestmentVault {
         env.storage()
             .instance()
             .set(&VaultKey::CachedTotalAssets, &(cached_ta - claimable));
+
+        // #738 — decrease unclaimed yield so total_assets stays correct
+        let unclaimed: i128 = env
+            .storage()
+            .persistent()
+            .get(&VaultKey::UnclaimedYield)
+            .unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&VaultKey::UnclaimedYield, &(unclaimed - claimable));
 
         events::yield_claimed(&env, &from, claimable);
         claimable
@@ -954,19 +1180,7 @@ impl InvestmentVault {
             shares * BPS_SCALE / total_shares
         };
 
-        let total_deposited_key = VaultKey::TotalDeposited(account.clone());
-        let total_deposited: i128 = env
-            .storage()
-            .persistent()
-            .get(&total_deposited_key)
-            .unwrap_or(0);
-        if env.storage().persistent().has(&total_deposited_key) {
-            env.storage().persistent().extend_ttl(
-                &total_deposited_key,
-                TTL_EXTEND_THRESHOLD_LEDGERS,
-                TTL_EXTEND_TO_LEDGERS,
-            );
-        }
+        let total_deposited = storage::read_total_deposited(&env, account.clone()).unwrap_or(0);
 
         PortfolioInfo {
             shares,
@@ -990,6 +1204,9 @@ impl InvestmentVault {
 
     /// Pay out an insurance claim for a defaulted project (owner only).
     /// Transfers `amount` from the insurance fund to `recipient`.
+    ///
+    /// The project must be settled with a non-zero impairment, and `amount`
+    /// is capped at that impairment (#700).
     #[only_owner]
     pub fn claim_insurance(env: Env, project_id: u32, recipient: Address, amount: i128) {
         require_multisig_disabled(&env);
@@ -1042,7 +1259,7 @@ impl InvestmentVault {
     /// Multi-asset vaults should extend this by adding accepted_assets to config.
     pub fn accepted_asset(env: Env) -> Address {
         require_current_state(&env);
-        env.storage().instance().get(&VaultKey::UsdcSac).unwrap()
+        storage::read_usdc_sac(&env)
     }
 
     // ── Management fee (#7) ───────────────────────────────────────────────────
@@ -1069,6 +1286,21 @@ impl InvestmentVault {
         if current_fee == fee_bps && current_recipient == Some(recipient.clone()) {
             return;
         }
+        // Re-validate the volume-discount tier: if the management fee was
+        // lowered below the active tier's discounted rate, remove the tier
+        // so it cannot charge more than the base fee (#717).
+        let tier_bps: u32 = env
+            .storage()
+            .instance()
+            .get(&VaultKey::VolumeTierFeeBps)
+            .unwrap_or(0);
+        if tier_bps > 0 && tier_bps > fee_bps {
+            env.storage()
+                .instance()
+                .remove(&VaultKey::VolumeTierThreshold);
+            env.storage().instance().remove(&VaultKey::VolumeTierFeeBps);
+        }
+
         env.storage()
             .instance()
             .set(&VaultKey::ManagementFeeBps, &fee_bps);
@@ -1177,7 +1409,7 @@ impl InvestmentVault {
         // Validate that the new address is a deployed ProjectRegistry by calling it.
         // Panics at call time if the address is not a valid registry contract.
         registry_interface::Client::new(&env, &new_registry).total_projects();
-        let old: Address = env.storage().instance().get(&VaultKey::Registry).unwrap();
+        let old: Address = storage::read_registry(&env);
         env.storage()
             .instance()
             .set(&VaultKey::Registry, &new_registry);
@@ -1187,7 +1419,7 @@ impl InvestmentVault {
     /// Return the current ProjectRegistry contract address.
     pub fn get_registry(env: Env) -> Address {
         require_current_state(&env);
-        env.storage().instance().get(&VaultKey::Registry).unwrap()
+        storage::read_registry(&env)
     }
 
     /// Return HBS token metadata for DEX listing and secondary market integration.
@@ -1239,15 +1471,25 @@ impl InvestmentVault {
         }
         require_not_settled(&env, project_id);
 
-        let usdc_sac: Address = env.storage().instance().get(&VaultKey::UsdcSac).unwrap();
-        soroban_sdk::token::TokenClient::new(&env, &usdc_sac).transfer(
-            &from,
-            &env.current_contract_address(),
-            &amount,
-        );
-
         let outstanding = read_i128(&env, &VaultKey::ProjectInvestment(project_id));
+        if outstanding <= 0 {
+            panic_with_error!(&env, VaultError::AmountNotPositive);
+        }
+
         let applied = amount.min(outstanding);
+        let usdc_sac: Address = storage::read_usdc_sac(&env);
+        let token_client = soroban_sdk::token::TokenClient::new(&env, &usdc_sac);
+
+        // Transfer only the amount that will be applied, not the full amount.
+        // This prevents over-payments from staying in the vault as unaccounted liquid USDC (#765).
+        token_client.transfer(&from, env.current_contract_address(), &applied);
+
+        // Refund any excess if the payer sent more than outstanding
+        if amount > applied {
+            let excess = amount - applied;
+            token_client.transfer(&env.current_contract_address(), &from, &excess);
+        }
+
         if applied > 0 {
             reduce_outstanding(&env, project_id, applied);
             let repaid = read_i128(&env, &VaultKey::ProjectRepaid(project_id));
@@ -1255,7 +1497,7 @@ impl InvestmentVault {
                 .persistent()
                 .set(&VaultKey::ProjectRepaid(project_id), &(repaid + applied));
         }
-        events::principal_repaid(&env, project_id, &from, amount, outstanding - applied);
+        events::principal_repaid(&env, project_id, &from, applied, outstanding - applied);
     }
 
     /// Close a matured project's books (#631). Owner-only.
@@ -1274,7 +1516,7 @@ impl InvestmentVault {
         require_current_state(&env);
         require_not_settled(&env, project_id);
 
-        let registry_addr: Address = env.storage().instance().get(&VaultKey::Registry).unwrap();
+        let registry_addr: Address = storage::read_registry(&env);
         if !registry_interface::Client::new(&env, &registry_addr).is_mature(&project_id) {
             panic_with_error!(&env, VaultError::ProjectNotMature);
         }
@@ -1290,6 +1532,12 @@ impl InvestmentVault {
             .persistent()
             .set(&VaultKey::ProjectSettled(project_id), &true);
 
+        // Invalidate the cached expected-returns so the next call recomputes
+        // from the updated TotalInvestments (settlement writes off impairment).
+        env.storage()
+            .persistent()
+            .remove(&VaultKey::CachedExpectedReturns);
+
         let repaid = read_i128(&env, &VaultKey::ProjectRepaid(project_id));
         events::project_settled(&env, project_id, repaid + impairment, repaid, impairment);
     }
@@ -1301,7 +1549,7 @@ impl InvestmentVault {
         let outstanding = read_i128(&env, &VaultKey::ProjectInvestment(project_id));
         let repaid = read_i128(&env, &VaultKey::ProjectRepaid(project_id));
         let impairment = read_i128(&env, &VaultKey::ProjectImpairment(project_id));
-        let registry_addr: Address = env.storage().instance().get(&VaultKey::Registry).unwrap();
+        let registry_addr: Address = storage::read_registry(&env);
         let mature = registry_interface::Client::new(&env, &registry_addr).is_mature(&project_id);
         ProjectPosition {
             funded: outstanding + repaid + impairment,
@@ -1340,7 +1588,7 @@ impl InvestmentVault {
     /// correlate by position.
     pub fn get_all_project_investments(env: Env) -> Vec<(u32, i128)> {
         require_current_state(&env);
-        let registry_addr: Address = env.storage().instance().get(&VaultKey::Registry).unwrap();
+        let registry_addr: Address = storage::read_registry(&env);
         let total = registry_interface::Client::new(&env, &registry_addr).total_projects();
         let mut results = Vec::new(&env);
         for id in 1..=total {
@@ -1401,6 +1649,20 @@ impl InvestmentVault {
         require_not_paused(&env);
         require_current_state(&env);
         if discounted_bps > MAX_MANAGEMENT_FEE_BPS {
+            panic_with_error!(&env, VaultError::FeeExceedsMaximum);
+        }
+        if threshold < 0 {
+            panic_with_error!(&env, VaultError::NegativeMaxTransactionAmount);
+        }
+        // The discounted rate must not exceed the *current* management fee,
+        // not just the absolute cap — otherwise a "discount" tier can charge
+        // more than the base fee (#717).
+        let current_fee: u32 = env
+            .storage()
+            .instance()
+            .get(&VaultKey::ManagementFeeBps)
+            .unwrap_or(0);
+        if discounted_bps > current_fee {
             panic_with_error!(&env, VaultError::FeeExceedsMaximum);
         }
         if threshold == 0 {
@@ -1531,9 +1793,20 @@ impl InvestmentVault {
         if amount <= 0 {
             panic_with_error!(&env, VaultError::AmountNotPositive);
         }
+        // #1102 — per-transaction bridge mint cap (0 means uncapped).
+        let cap: i128 = env
+            .storage()
+            .instance()
+            .get(&VaultKey::MaxBridgeMintAmount)
+            .unwrap_or(0);
+        if cap > 0 && amount > cap {
+            panic_with_error!(&env, VaultError::BridgeMintExceedsLimit);
+        }
         if Base::total_supply(&env) + amount > MAX_HBS_SUPPLY {
             panic_with_error!(&env, VaultError::MaxSupplyExceeded);
         }
+        // #736 — settle YieldDebt before minting bridge shares
+        settle_yield_debt(&env, &to);
         Base::mint(&env, &to, amount);
         lock_deposit(&env, &to);
         events::bridge_mint(&env, &to, amount);
@@ -1542,12 +1815,38 @@ impl InvestmentVault {
     /// Burn HBS shares to initiate an outbound cross-chain bridge transfer (#184).
     pub fn bridge_burn(env: Env, from: Address, amount: i128) {
         require_current_state(&env);
-        from.require_auth();
         if amount <= 0 {
             panic_with_error!(&env, VaultError::AmountNotPositive);
         }
         Base::burn(&env, &from, amount);
         events::bridge_burn(&env, &from, amount);
+    }
+
+    /// Set the per-transaction HBS mint cap for bridge operations (owner-only) (#1102).
+    ///
+    /// Pass 0 to remove the cap. Any positive value limits each `bridge_mint`
+    /// call to at most `amount` HBS shares; a compromised bridge contract can
+    /// then mint no more than this amount per transaction.
+    #[only_owner]
+    pub fn set_max_bridge_mint_amount(env: Env, amount: i128) {
+        require_not_paused(&env);
+        require_current_state(&env);
+        if amount < 0 {
+            panic_with_error!(&env, VaultError::AmountNotPositive);
+        }
+        env.storage()
+            .instance()
+            .set(&VaultKey::MaxBridgeMintAmount, &amount);
+        events::max_bridge_mint_amount_set(&env, amount);
+    }
+
+    /// Return the current per-transaction bridge mint cap (0 = no limit) (#1102).
+    pub fn max_bridge_mint_amount(env: Env) -> i128 {
+        require_current_state(&env);
+        env.storage()
+            .instance()
+            .get(&VaultKey::MaxBridgeMintAmount)
+            .unwrap_or(0)
     }
 
     // ── Wormhole bridge ────────────────────────────────────────────────────────
@@ -1588,10 +1887,10 @@ impl InvestmentVault {
         amount: i128,
         target_chain: u32,
         recipient: BytesN<32>,
+        recipient_kind: u32,
         nonce: u64,
     ) -> u64 {
         require_current_state(&env);
-        from.require_auth();
         if amount <= 0 {
             panic_with_error!(&env, VaultError::AmountNotPositive);
         }
@@ -1606,6 +1905,7 @@ impl InvestmentVault {
         let payload = wormhole::BridgeTransferPayload {
             token_address,
             recipient: recipient.clone(),
+            recipient_kind,
             amount,
             source_chain: wormhole::chain_id::STELLAR,
             target_chain,
@@ -1635,6 +1935,11 @@ impl InvestmentVault {
         let parsed = client.verify_vaa(&vaa);
         let transfer = wormhole::parse_bridge_payload(&env, &parsed.payload);
 
+        // Reject non-positive amounts before minting (#760).
+        if transfer.amount <= 0 {
+            panic_with_error!(&env, VaultError::AmountNotPositive);
+        }
+
         // Trust decision keyed off the VAA envelope's guardian-verified origin
         // chain, not the payload-embedded (unverified) transfer.source_chain (#452).
         let trusted: bool = env
@@ -1663,22 +1968,23 @@ impl InvestmentVault {
         {
             panic_with_error!(&env, VaultError::BridgeTokenMismatch);
         }
-        let digest: BytesN<32> = env.crypto().sha256(&vaa).into();
-        if env
-            .storage()
-            .persistent()
-            .has(&BridgeDataKey::ConsumedVaa(digest.clone()))
-        {
+        // Replay protection: key on the payload body hash (and emitter identity),
+        // not the full VAA bytes — a re-signed copy of the same message with a
+        // different guardian signature subset produces different VAA bytes but
+        // the same body, so hashing the body catches replays (#759).
+        let digest: BytesN<32> = env.crypto().sha256(&parsed.payload).into();
+        let replay_key = BridgeDataKey::ConsumedVaa(digest.clone());
+        if env.storage().persistent().has(&replay_key) {
             panic_with_error!(&env, VaultError::VaaAlreadyConsumed);
         }
-        env.storage()
-            .persistent()
-            .set(&BridgeDataKey::ConsumedVaa(digest), &true);
+        env.storage().persistent().set(&replay_key, &true);
 
-        let to = wormhole::bytes32_to_address(&env, &transfer.recipient);
+        let to = wormhole::bytes32_to_address(&env, &transfer.recipient, transfer.recipient_kind);
         if Base::total_supply(&env) + transfer.amount > MAX_HBS_SUPPLY {
             panic_with_error!(&env, VaultError::MaxSupplyExceeded);
         }
+        // #736 — settle YieldDebt before minting bridge shares
+        settle_yield_debt(&env, &to);
         Base::mint(&env, &to, transfer.amount);
         lock_deposit(&env, &to);
         events::bridge_transfer_completed(
@@ -1757,6 +2063,7 @@ impl InvestmentVault {
         amount: i128,
         data: Bytes,
     ) {
+        require_not_paused(&env);
         require_current_state(&env);
         if amount <= 0 {
             panic_with_error!(&env, VaultError::AmountNotPositive);
@@ -1764,23 +2071,31 @@ impl InvestmentVault {
         initiator.require_auth();
 
         let fee_bps = Self::flash_loan_fee(env.clone()) as i128;
-        let fee = amount * fee_bps / BPS_SCALE;
-
-        let vault = env.current_contract_address();
-
-        if Base::total_supply(&env) + amount + fee > MAX_HBS_SUPPLY {
-            panic_with_error!(&env, VaultError::MaxSupplyExceeded);
+        let fee = amount
+            .checked_mul(fee_bps)
+            .and_then(|v| v.checked_div(BPS_SCALE))
+            .unwrap_or_else(|| panic_with_error!(&env, VaultError::FlashLoanFeeOutOfRange));
+        if amount > claimable_liquidity(&env) {
+            panic_with_error!(&env, VaultError::InsufficientLiquid);
         }
-        Base::mint(&env, &borrower, amount + fee);
-
-        let client = FlashLoanReceiverClient::new(&env, &borrower);
-        let ok = client.flash_loan_callback(&initiator, &vault, &amount, &fee, &data);
-        if !ok {
+        let vault = env.current_contract_address();
+        let token_address = storage::read_usdc_sac(&env);
+        let token = soroban_sdk::token::TokenClient::new(&env, &token_address);
+        let balance_before = token.balance(&vault);
+        let required_balance = balance_before
+            .checked_add(fee)
+            .unwrap_or_else(|| panic_with_error!(&env, VaultError::FlashLoanFeeOutOfRange));
+        // Block vault reentry while its NAV is temporarily reduced by the loan.
+        env.storage()
+            .instance()
+            .set(&VaultKey::FlashLoanActive, &true);
+        token.transfer(&vault, &borrower, &amount);
+        let ok = FlashLoanReceiverClient::new(&env, &borrower)
+            .flash_loan_callback(&initiator, &vault, &amount, &fee, &data);
+        if !ok || token.balance(&vault) < required_balance {
             panic_with_error!(&env, VaultError::FlashLoanCallbackFailed);
         }
-
-        Base::transfer(&env, &borrower, &MuxedAddress::from(&vault), amount + fee);
-        Base::burn(&env, &vault, amount + fee);
+        env.storage().instance().remove(&VaultKey::FlashLoanActive);
 
         events::flash_loan(&env, &initiator, &borrower, amount, fee);
     }
@@ -1865,7 +2180,7 @@ impl InvestmentVault {
         if amount <= 0 {
             panic_with_error!(&env, VaultError::AmountNotPositive);
         }
-        let registry_addr: Address = env.storage().instance().get(&VaultKey::Registry).unwrap();
+        let registry_addr: Address = storage::read_registry(&env);
         let registry = registry_interface::Client::new(&env, &registry_addr);
         let project = registry.get_project(&project_id);
 
@@ -1962,6 +2277,12 @@ impl InvestmentVault {
     // ── Compliance / regulatory reporting ─────────────────────────────────────
 
     const MAX_COMPLIANCE_EVENTS: u64 = 1000;
+    /// Maximum number of events `get_compliance_events` returns per call (#511, #707).
+    // Leave one footprint entry for the contract instance within the 100-entry limit.
+    const MAX_COMPLIANCE_EVENTS_PER_QUERY: u64 = 99;
+    /// Maximum length in bytes for `event_type` and `data` fields in
+    /// `record_compliance_event` (#718).
+    const MAX_COMPLIANCE_FIELD_LEN: u32 = 256;
 
     /// Set the maximum transaction amount limit for compliance monitoring (owner-only) (#184).
     #[only_owner]
@@ -1993,6 +2314,14 @@ impl InvestmentVault {
     #[only_owner]
     pub fn record_compliance_event(env: Env, event_type: String, data: String) {
         require_current_state(&env);
+        // Bound the string fields so a single call cannot write an
+        // arbitrarily large persistent entry (#718).
+        if event_type.len() > Self::MAX_COMPLIANCE_FIELD_LEN {
+            panic_with_error!(&env, VaultError::ComplianceFieldTooLong);
+        }
+        if data.len() > Self::MAX_COMPLIANCE_FIELD_LEN {
+            panic_with_error!(&env, VaultError::ComplianceFieldTooLong);
+        }
         let counter: u64 = env
             .storage()
             .instance()
@@ -2034,12 +2363,21 @@ impl InvestmentVault {
     }
 
     /// Retrieve a range of compliance events for reporting (#184).
+    ///
+    /// The range is inclusive and scans at most `MAX_COMPLIANCE_EVENTS_PER_QUERY`
+    /// sequence numbers starting at `from`.
     pub fn get_compliance_events(env: Env, from: u64, to: u64) -> Vec<ComplianceEventData> {
         require_current_state(&env);
         if from > to {
             return Vec::new(&env);
         }
-        let max = if to - from > 100 { from + 100 } else { to };
+        // `from..=max` is inclusive, so the last seq is `from + LIMIT - 1` (#707).
+        // No overflow: `to - from >= LIMIT` implies `from + LIMIT - 1 < to`.
+        let max = if to - from >= Self::MAX_COMPLIANCE_EVENTS_PER_QUERY {
+            from + Self::MAX_COMPLIANCE_EVENTS_PER_QUERY - 1
+        } else {
+            to
+        };
         let mut events_vec = Vec::new(&env);
         for seq in from..=max {
             if let Some(event) = env
@@ -2051,6 +2389,55 @@ impl InvestmentVault {
             }
         }
         events_vec
+    }
+
+    /// Paged compliance-event view with continuation sequence and retention bounds (#1053).
+    ///
+    /// Scans at most `MAX_COMPLIANCE_EVENTS_PER_QUERY` sequence numbers starting at
+    /// `from`, returning only the events that are still present in persistent storage
+    /// (pruned entries are skipped transparently).  The returned `next_seq` is the
+    /// sequence number to pass as `from` on the next call; when `next_seq > retention_end`
+    /// the client has reached the end of the log.  `retention_start` and `retention_end`
+    /// reflect the current retention window and can be used to bound the initial `from`.
+    pub fn get_compliance_events_page(env: Env, from: u64) -> ComplianceEventPage {
+        require_current_state(&env);
+        let retention_end: u64 = env
+            .storage()
+            .instance()
+            .get(&VaultKey::ComplianceEventCounter)
+            .unwrap_or(0);
+        // The oldest retained sequence is `retention_end - MAX_COMPLIANCE_EVENTS + 1`
+        // (clamped to 1 so we never produce sequence 0, which is never written).
+        let retention_start: u64 = if retention_end >= Self::MAX_COMPLIANCE_EVENTS {
+            retention_end - Self::MAX_COMPLIANCE_EVENTS + 1
+        } else {
+            1
+        };
+        // Clamp `from` into the retention window so callers that start below it still work.
+        let start = from.max(retention_start);
+        let scan_end = if retention_end.saturating_sub(start) >= Self::MAX_COMPLIANCE_EVENTS_PER_QUERY {
+            start + Self::MAX_COMPLIANCE_EVENTS_PER_QUERY - 1
+        } else {
+            retention_end
+        };
+        let mut events_vec = Vec::new(&env);
+        for seq in start..=scan_end {
+            if let Some(event) = env
+                .storage()
+                .persistent()
+                .get::<VaultKey, ComplianceEventData>(&VaultKey::ComplianceEvent(seq))
+            {
+                events_vec.push_back(event);
+            }
+        }
+        // `next_seq` is the first sequence after the scanned window.
+        let next_seq = scan_end + 1;
+        ComplianceEventPage {
+            events: events_vec,
+            next_seq,
+            retention_start,
+            retention_end,
+        }
     }
 
     /// Capture a snapshot of key vault metrics for regulatory reporting (owner-only) (#184).
@@ -2164,7 +2551,7 @@ fn fund_project_internal(env: Env, project_id: u32, amount: i128) {
     check_max_transaction_amount(&env, amount);
     require_not_settled(&env, project_id);
 
-    let registry_addr: Address = env.storage().instance().get(&VaultKey::Registry).unwrap();
+    let registry_addr: Address = storage::read_registry(&env);
     let registry = registry_interface::Client::new(&env, &registry_addr);
 
     // The registry's own getters (including get_project) remain callable
@@ -2223,7 +2610,7 @@ fn fund_project_internal(env: Env, project_id: u32, amount: i128) {
         panic_with_error!(&env, VaultError::InvestmentCapExceeded);
     }
 
-    let usdc_sac: Address = env.storage().instance().get(&VaultKey::UsdcSac).unwrap();
+    let usdc_sac: Address = storage::read_usdc_sac(&env);
     let liquid = soroban_sdk::token::TokenClient::new(&env, &usdc_sac)
         .balance(&env.current_contract_address());
 
@@ -2271,11 +2658,17 @@ fn fund_project_internal(env: Env, project_id: u32, amount: i128) {
         .persistent()
         .set(&VaultKey::TotalInvestments, &(total_inv + amount));
 
+    // Invalidate expected-returns cache so next get_expected_returns recomputes (#746).
+    env.storage()
+        .persistent()
+        .remove(&VaultKey::CachedExpectedReturns);
+
     events::project_funded(&env, project_id, amount, &project.owner);
 }
 
 fn receive_yield_internal(env: Env, from: Address, amount: i128) {
     require_current_state(&env);
+    from.require_auth();
     if amount <= 0 {
         panic_with_error!(&env, VaultError::YieldAmountNotPositive);
     }
@@ -2284,7 +2677,7 @@ fn receive_yield_internal(env: Env, from: Address, amount: i128) {
         panic_with_error!(&env, VaultError::NoSharesOutstanding);
     }
 
-    let usdc_sac: Address = env.storage().instance().get(&VaultKey::UsdcSac).unwrap();
+    let usdc_sac: Address = storage::read_usdc_sac(&env);
     soroban_sdk::token::TokenClient::new(&env, &usdc_sac).transfer(
         &from,
         env.current_contract_address(),
@@ -2301,7 +2694,45 @@ fn receive_yield_internal(env: Env, from: Address, amount: i128) {
         .persistent()
         .set(&VaultKey::YieldPerShareAccum, &(accum + delta));
 
+    // #738 — track unclaimed yield so total_assets can exclude it.
+    // The USDC just received is also sitting in the vault's liquid balance
+    // (lifting NAV), and is separately claimable via claim_yield. Without
+    // excluding it, the same yield is counted twice: once as share price
+    // appreciation and once as a claimable amount.
+    let unclaimed: i128 = env
+        .storage()
+        .persistent()
+        .get(&VaultKey::UnclaimedYield)
+        .unwrap_or(0);
+    env.storage()
+        .persistent()
+        .set(&VaultKey::UnclaimedYield, &(unclaimed + amount));
+
     events::yield_received(&env, &from, amount);
+}
+
+/// Checkpoint an account's YieldDebt to the current accumulator (#736, #737).
+///
+/// Must be called BEFORE every balance change (mint, burn, transfer) so the
+/// account's pending yield is settled at the old share balance and they can
+/// never claim yield that accrued before they held their current shares.
+fn settle_yield_debt(env: &Env, account: &Address) {
+    let accum: i128 = env
+        .storage()
+        .persistent()
+        .get(&VaultKey::YieldPerShareAccum)
+        .unwrap_or(0);
+    env.storage()
+        .persistent()
+        .set(&VaultKey::YieldDebt(account.clone()), &accum);
+}
+
+/// Settle both sides of a transfer before the balance change (#737).
+/// Without this, a holder could claim yield, transfer shares to a fresh
+/// address with zero debt, and claim the same yield again.
+fn settle_yield_debt_transfer(env: &Env, from: &Address, to: &Address) {
+    settle_yield_debt(env, from);
+    settle_yield_debt(env, to);
 }
 
 fn claim_insurance_internal(env: Env, project_id: u32, recipient: Address, amount: i128) {
@@ -2310,6 +2741,23 @@ fn claim_insurance_internal(env: Env, project_id: u32, recipient: Address, amoun
         panic_with_error!(&env, VaultError::ClaimAmountNotPositive);
     }
     check_max_transaction_amount(&env, amount);
+    // Only a loss the vault actually booked can be claimed (#565, #700): the
+    // project must have been settled via `settle_project` (which requires
+    // the registry to know it and report it mature) with principal written
+    // off as impairment, and the claim can't exceed that write-off. This
+    // rules out made-up project ids and active or fully repaid projects.
+    let settled: bool = env
+        .storage()
+        .persistent()
+        .get(&VaultKey::ProjectSettled(project_id))
+        .unwrap_or(false);
+    let impairment = read_i128(&env, &VaultKey::ProjectImpairment(project_id));
+    if !settled || impairment <= 0 {
+        panic_with_error!(&env, VaultError::ProjectNotImpaired);
+    }
+    if amount > impairment {
+        panic_with_error!(&env, VaultError::ClaimExceedsImpairment);
+    }
     let already_claimed: bool = env
         .storage()
         .persistent()
@@ -2334,7 +2782,7 @@ fn claim_insurance_internal(env: Env, project_id: u32, recipient: Address, amoun
         .persistent()
         .set(&VaultKey::InsuranceFund, &(fund - amount));
 
-    let usdc_sac: Address = env.storage().instance().get(&VaultKey::UsdcSac).unwrap();
+    let usdc_sac: Address = storage::read_usdc_sac(&env);
     soroban_sdk::token::TokenClient::new(&env, &usdc_sac).transfer(
         &env.current_contract_address(),
         &recipient,
@@ -2399,7 +2847,7 @@ fn require_multisig_disabled(env: &Env) {
         .get(&VaultKey::MultiSigThreshold)
         .unwrap_or(0);
     if !multisig::is_multisig_disabled(threshold) {
-        panic_with_error!(env, VaultError::InsufficientApprovals);
+        panic_with_error!(env, VaultError::MultisigEnabledUseApprovedVariant);
     }
 }
 
@@ -2411,11 +2859,27 @@ fn read_state_version(env: &Env) -> u32 {
 }
 
 fn require_current_state(env: &Env) {
+    if env
+        .storage()
+        .instance()
+        .get(&VaultKey::FlashLoanActive)
+        .unwrap_or(false)
+    {
+        panic_with_error!(env, VaultError::FlashLoanCallbackFailed);
+    }
     if read_state_version(env) != STATE_VERSION {
         panic_with_error!(env, VaultError::UnsupportedStateVersion);
     }
 }
 
+/// Maximum wall-clock seconds a per-operation pause may remain active before it
+/// expires automatically. After `PAUSE_MAX_DURATION_SECONDS` have elapsed since
+/// the pause was set, the guard functions treat the pause as lifted without
+/// requiring an explicit unpause call (#945).
+const PAUSE_MAX_DURATION_SECONDS: u64 = 86_400; // 24 hours
+
+fn require_not_paused(env: &Env) {
+    let paused: bool = env
 /// Enforce the configured compliance transaction limit, if any (#457).
 /// `0` (the default) means "no limit configured" — matches the documented
 /// convention for `MaxTransactionAmount`.
@@ -2434,7 +2898,23 @@ fn read_total_assets(env: &Env) -> i128 {
     let expected = InvestmentVault::get_expected_returns(env.clone());
     // Queued redemptions are already owed to burned shares; they are a
     // liability of the vault, not an asset of the remaining holders (#613).
-    liquid_usdc(env) + investments + expected - queued_liabilities(env)
+    // Insurance fund is reserved for claims, not depositor NAV (#745).
+    let insurance_fund: i128 = env
+        .storage()
+        .persistent()
+        .get(&VaultKey::InsuranceFund)
+        .unwrap_or(0);
+    //
+    // #738 — unclaimed yield is a liability to the holders who will claim it,
+    // not an asset of the current share price. Without this subtraction the
+    // same USDC is counted twice: once as NAV (share price) and once as a
+    // separately claimable amount via claim_yield.
+    let unclaimed: i128 = env
+        .storage()
+        .persistent()
+        .get(&VaultKey::UnclaimedYield)
+        .unwrap_or(0);
+    liquid_usdc(env) + investments + expected - queued_liabilities(env) - insurance_fund - unclaimed
 }
 
 fn queued_liabilities(env: &Env) -> i128 {
@@ -2451,18 +2931,51 @@ fn set_queued_liabilities(env: &Env, value: i128) {
 }
 
 fn liquid_usdc(env: &Env) -> i128 {
-    let usdc_sac: Address = env.storage().instance().get(&VaultKey::UsdcSac).unwrap();
+    let usdc_sac: Address = storage::read_usdc_sac(env);
     soroban_sdk::token::TokenClient::new(env, &usdc_sac).balance(&env.current_contract_address())
 }
 
+/// Claimable liquidity for queue settlement: balance minus the insurance fund
+/// reserve and outstanding yield obligations (#762). Queued redeemers must not
+/// be able to drain USDC reserved for insurance or unclaimed yield.
+fn claimable_liquidity(env: &Env) -> i128 {
+    let balance = liquid_usdc(env);
+    let insurance_fund: i128 = env
+        .storage()
+        .persistent()
+        .get(&VaultKey::InsuranceFund)
+        .unwrap_or(0);
+    let outstanding_yield: i128 = env
+        .storage()
+        .persistent()
+        .get(&VaultKey::UnclaimedYield)
+        .unwrap_or(0);
+    (balance - insurance_fund - outstanding_yield).max(0)
+}
+
+/// Virtual share offset to prevent first-depositor / donation share-inflation
+/// attacks (#744). Uses the ERC-4626 decimals-offset pattern.
+///
+/// **Known limitation (#957):** this offset (1 000 stroops = 0.0001 USDC) is
+/// applied only during share *minting* (`convert_to_shares` / `shares_for_assets`).
+/// `convert_to_assets` and `assets_for_shares` do not apply the offset on
+/// redemption, so the asymmetry means the protection weakens as the donation
+/// grows relative to the offset. The test `test_donation_attack_virtual_offset_bounds_victim_loss`
+/// exercises the attack scenario and will fail if the offset is insufficient.
+const VIRTUAL_SHARES_OFFSET: i128 = 1_000;
+
 /// Same formula as `convert_to_shares`, without caching NAV.
+/// Uses virtual shares/assets offset to prevent donation-based inflation (#744).
 fn shares_for_assets(env: &Env, usdc_amount: i128) -> i128 {
     let total_assets = read_total_assets(env);
     let total_shares = Base::total_supply(env);
-    if total_shares == 0 || total_assets == 0 {
+    // Virtual offset: shares = usdc * (total_shares + VIRTUAL) / (total_assets + VIRTUAL)
+    let virtual_shares = total_shares + VIRTUAL_SHARES_OFFSET;
+    let virtual_assets = total_assets + VIRTUAL_SHARES_OFFSET;
+    if virtual_shares == virtual_assets || virtual_shares <= 0 || virtual_assets <= 0 {
         usdc_amount
     } else {
-        usdc_amount * total_shares / total_assets
+        usdc_amount * virtual_shares / virtual_assets
     }
 }
 
@@ -2518,13 +3031,9 @@ fn deposit_breakdown(env: &Env, usdc_amount: i128) -> (i128, i128, i128) {
     let volume_threshold: Option<i128> =
         env.storage().instance().get(&VaultKey::VolumeTierThreshold);
     let volume_tier_bps: Option<u32> = env.storage().instance().get(&VaultKey::VolumeTierFeeBps);
-    let effective_fee_bps = logic::logic::calculate_dynamic_fee_bps(
-        usdc_amount,
-        fee_bps,
-        volume_threshold,
-        volume_tier_bps,
-    );
-    let fee_amount = usdc_amount * (effective_fee_bps as i128) / BPS_SCALE;
+    let effective_fee_bps =
+        logic::calculate_dynamic_fee_bps(usdc_amount, fee_bps, volume_threshold, volume_tier_bps);
+    let fee_amount = logic::calculate_performance_fee(usdc_amount, effective_fee_bps);
     (premium, fee_amount, usdc_amount - premium - fee_amount)
 }
 
@@ -2568,6 +3077,8 @@ fn vault_paused(env: &Env) -> bool {
         .instance()
         .get(&VaultKey::Paused)
         .unwrap_or(false)
+        || InvestmentVault::is_deposits_paused(env.clone())
+        || InvestmentVault::is_withdrawals_paused(env.clone())
 }
 
 /// Non-panicking form of `check_deposit_lock` (#33).
@@ -2591,13 +3102,38 @@ fn check_max_transaction_amount(env: &Env, amount: i128) {
 }
 
 fn require_not_paused(env: &Env) {
+    if vault_paused(env) {
+        panic_with_error!(env, VaultError::Paused);
+    }
+}
+
+fn is_pause_active(env: &Env, start_key: &VaultKey) -> bool {
+    let start: u64 = match env.storage().instance().get(start_key) {
+        Some(t) => t,
+        None => return false,
+    };
+    env.ledger().timestamp().saturating_sub(start) < PAUSE_MAX_DURATION_SECONDS
+}
+
+fn require_deposits_not_paused(env: &Env) {
     let paused: bool = env
         .storage()
         .instance()
-        .get(&VaultKey::Paused)
+        .get(&VaultKey::DepositsPaused)
         .unwrap_or(false);
-    if paused {
-        panic_with_error!(env, VaultError::Paused);
+    if paused && is_pause_active(env, &VaultKey::DepositsPauseStart) {
+        panic_with_error!(env, VaultError::DepositsPaused);
+    }
+}
+
+fn require_withdrawals_not_paused(env: &Env) {
+    let paused: bool = env
+        .storage()
+        .instance()
+        .get(&VaultKey::WithdrawalsPaused)
+        .unwrap_or(false);
+    if paused && is_pause_active(env, &VaultKey::WithdrawalsPauseStart) {
+        panic_with_error!(env, VaultError::WithdrawalsPaused);
     }
 }
 
@@ -2606,6 +3142,27 @@ fn require_emergency_admin(env: &Env, caller: &Address) {
     let emergency_admin: Option<Address> = env.storage().instance().get(&VaultKey::EmergencyAdmin);
     if emergency_admin.as_ref() != Some(caller) {
         panic_with_error!(env, VaultError::NotEmergencyAdmin);
+    }
+}
+
+/// Shared transfer restriction checks used by both `transfer` and
+/// `transfer_from` (#739). Blocks transfers to the vault's own address and
+/// transfers during an active funding round.
+fn check_transfer_restrictions(e: &Env, to: &Address) {
+    // Soroban has no zero address; the vault's own address is the closest
+    // equivalent — shares sent here can never be recovered (#118).
+    if *to == e.current_contract_address() {
+        panic_with_error!(e, VaultError::TransferToVaultBlocked);
+    }
+    // Block share transfers while a funding round is active to prevent
+    // vault-accounting manipulation during project funding (#38).
+    let round_active: bool = e
+        .storage()
+        .instance()
+        .get(&VaultKey::FundingRoundActive)
+        .unwrap_or(false);
+    if round_active {
+        panic_with_error!(e, VaultError::FundingRoundActive);
     }
 }
 
@@ -2660,24 +3217,194 @@ fn check_deposit_lock(env: &Env, address: &Address) {
 
 #[contractimpl]
 impl InvestmentVault {
+    /// Pause deposits only (#750). Owner or emergency admin.
+    /// Paused state expires after `PAUSE_MAX_DURATION_SECONDS` unless renewed.
     #[only_owner]
-    pub fn pause(env: Env) {
-        env.storage().instance().set(&VaultKey::Paused, &true);
+    pub fn pause_deposits(env: Env) {
+        env.storage()
+            .instance()
+            .set(&VaultKey::PausedBy, &String::from_str(&env, "owner"));
+        let now = env.ledger().timestamp();
+        env.storage()
+            .instance()
+            .set(&VaultKey::DepositsPaused, &true);
+        env.storage().instance().set(
+            &VaultKey::DepositsPausedUntil,
+            &(now + PAUSE_MAX_DURATION_SECONDS),
+        );
         events::paused(&env);
     }
 
+    /// Pause withdrawals only (#750). Owner or emergency admin.
+    /// Paused state expires after `PAUSE_MAX_DURATION_SECONDS` unless renewed.
     #[only_owner]
-    pub fn unpause(env: Env) {
-        env.storage().instance().set(&VaultKey::Paused, &false);
+    pub fn pause_withdrawals(env: Env) {
+        env.storage()
+            .instance()
+            .set(&VaultKey::PausedBy, &String::from_str(&env, "owner"));
+        let now = env.ledger().timestamp();
+        env.storage()
+            .instance()
+            .set(&VaultKey::WithdrawalsPaused, &true);
+        env.storage().instance().set(
+            &VaultKey::WithdrawalsPausedUntil,
+            &(now + PAUSE_MAX_DURATION_SECONDS),
+        );
+        events::paused(&env);
+    }
+
+    /// Pause both deposits and withdrawals (#750). Owner or emergency admin.
+    /// Both paused states expire after `PAUSE_MAX_DURATION_SECONDS` unless renewed.
+    #[only_owner]
+    pub fn pause(env: Env) {
+        env.storage()
+            .instance()
+            .set(&VaultKey::PausedBy, &String::from_str(&env, "owner"));
+        let now = env.ledger().timestamp();
+        env.storage()
+            .instance()
+            .set(&VaultKey::DepositsPaused, &true);
+        env.storage().instance().set(
+            &VaultKey::DepositsPausedUntil,
+            &(now + PAUSE_MAX_DURATION_SECONDS),
+        );
+        env.storage()
+            .instance()
+            .set(&VaultKey::WithdrawalsPaused, &true);
+        env.storage().instance().set(
+            &VaultKey::WithdrawalsPausedUntil,
+            &(now + PAUSE_MAX_DURATION_SECONDS),
+        );
+        events::paused(&env);
+    }
+
+    /// Unpause deposits (#750). Owner or emergency admin.
+    #[only_owner]
+    pub fn unpause_deposits(env: Env) {
+        env.storage()
+            .instance()
+            .set(&VaultKey::DepositsPaused, &false);
+        env.storage()
+            .instance()
+            .remove(&VaultKey::DepositsPausedUntil);
         events::unpaused(&env);
     }
 
-    /// Return whether the vault is currently paused (#72).
+    /// Unpause withdrawals (#750). Owner or emergency admin.
+    #[only_owner]
+    pub fn unpause_withdrawals(env: Env) {
+        env.storage()
+            .instance()
+            .set(&VaultKey::WithdrawalsPaused, &false);
+        env.storage()
+            .instance()
+            .remove(&VaultKey::WithdrawalsPausedUntil);
+        events::unpaused(&env);
+    }
+
+    /// Unpause both deposits and withdrawals (#750). Owner or emergency admin.
+    #[only_owner]
+    pub fn unpause(env: Env) {
+        env.storage().instance().remove(&VaultKey::Paused);
+        env.storage().instance().remove(&VaultKey::PausedBy);
+        env.storage()
+            .instance()
+            .set(&VaultKey::DepositsPaused, &false);
+        env.storage()
+            .instance()
+            .remove(&VaultKey::DepositsPausedUntil);
+        env.storage()
+            .instance()
+            .set(&VaultKey::WithdrawalsPaused, &false);
+        env.storage()
+            .instance()
+            .remove(&VaultKey::WithdrawalsPausedUntil);
+        events::unpaused(&env);
+    }
+
+    /// Return whether deposits are currently paused (#750).
+    pub fn is_deposits_paused(env: Env) -> bool {
+        if env
+            .storage()
+            .instance()
+            .get(&VaultKey::Paused)
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        let paused: bool = env
+            .storage()
+            .instance()
+            .get(&VaultKey::DepositsPaused)
+            .unwrap_or(false);
+        if !paused {
+            return false;
+        }
+        // Check expiry (#750): pause expires unless renewed.
+        let paused_until: Option<u64> =
+            env.storage().instance().get(&VaultKey::DepositsPausedUntil);
+        if let Some(until) = paused_until {
+            if env.ledger().timestamp() >= until {
+                // Auto-expire
+                env.storage()
+                    .instance()
+                    .set(&VaultKey::DepositsPaused, &false);
+                env.storage()
+                    .instance()
+                    .remove(&VaultKey::DepositsPausedUntil);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Return whether withdrawals are currently paused (#750).
+    pub fn is_withdrawals_paused(env: Env) -> bool {
+        if env
+            .storage()
+            .instance()
+            .get(&VaultKey::Paused)
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        let paused: bool = env
+            .storage()
+            .instance()
+            .get(&VaultKey::WithdrawalsPaused)
+            .unwrap_or(false);
+        if !paused {
+            return false;
+        }
+        // Check expiry (#750): pause expires unless renewed.
+        let paused_until: Option<u64> = env
+            .storage()
+            .instance()
+            .get(&VaultKey::WithdrawalsPausedUntil);
+        if let Some(until) = paused_until {
+            if env.ledger().timestamp() >= until {
+                // Auto-expire
+                env.storage()
+                    .instance()
+                    .set(&VaultKey::WithdrawalsPaused, &false);
+                env.storage()
+                    .instance()
+                    .remove(&VaultKey::WithdrawalsPausedUntil);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Return whether the vault is currently paused (#72, #750).
+    /// True if either deposits or withdrawals are paused.
     pub fn is_paused(env: Env) -> bool {
         env.storage()
             .instance()
             .get(&VaultKey::Paused)
             .unwrap_or(false)
+            || Self::is_deposits_paused(env.clone())
+            || Self::is_withdrawals_paused(env)
     }
 
     /// Set (or clear, via `None`) the emergency-admin address. Owner-only (#43).
@@ -2707,15 +3434,68 @@ impl InvestmentVault {
         caller.require_auth();
         require_emergency_admin(&env, &caller);
         env.storage().instance().set(&VaultKey::Paused, &true);
+        env.storage()
+            .instance()
+            .set(&VaultKey::PausedBy, &String::from_str(&env, "emergency"));
         events::paused(&env);
     }
 
     /// Unpause the vault as the emergency admin, without requiring owner auth (#43).
+    /// The emergency admin can only unpause if they were the one who paused it (#763).
     pub fn emergency_unpause(env: Env, caller: Address) {
         caller.require_auth();
         require_emergency_admin(&env, &caller);
+        // Only allow emergency admin to unpause if they paused it (#763).
+        // If the owner paused it, only the owner can unpause.
+        let paused_by: Option<String> = env.storage().instance().get(&VaultKey::PausedBy);
+        if paused_by != Some(String::from_str(&env, "emergency")) {
+            panic_with_error!(&env, VaultError::NotEmergencyAdmin);
+        }
         env.storage().instance().set(&VaultKey::Paused, &false);
+        env.storage().instance().remove(&VaultKey::PausedBy);
         events::unpaused(&env);
+    }
+
+    // ── Per-operation pause switches (#945) ───────────────────────────────────
+
+    /// Pause deposits only, leaving withdrawals and claims unaffected.
+    /// Auto-expires after PAUSE_MAX_DURATION_SECONDS.
+    #[only_owner]
+    pub fn pause_deposits(env: Env) {
+        env.storage().instance().set(&VaultKey::DepositsPaused, &true);
+        env.storage().instance().set(&VaultKey::DepositsPauseStart, &env.ledger().timestamp());
+    }
+
+    /// Lift the deposits pause before its natural expiry.
+    #[only_owner]
+    pub fn unpause_deposits(env: Env) {
+        env.storage().instance().set(&VaultKey::DepositsPaused, &false);
+    }
+
+    /// Return whether deposits are currently paused (and the pause has not yet expired).
+    pub fn is_deposits_paused(env: Env) -> bool {
+        let paused: bool = env.storage().instance().get(&VaultKey::DepositsPaused).unwrap_or(false);
+        paused && is_pause_active(&env, &VaultKey::DepositsPauseStart)
+    }
+
+    /// Pause withdrawals only, leaving deposits and claims unaffected.
+    /// Auto-expires after PAUSE_MAX_DURATION_SECONDS.
+    #[only_owner]
+    pub fn pause_withdrawals(env: Env) {
+        env.storage().instance().set(&VaultKey::WithdrawalsPaused, &true);
+        env.storage().instance().set(&VaultKey::WithdrawalsPauseStart, &env.ledger().timestamp());
+    }
+
+    /// Lift the withdrawals pause before its natural expiry.
+    #[only_owner]
+    pub fn unpause_withdrawals(env: Env) {
+        env.storage().instance().set(&VaultKey::WithdrawalsPaused, &false);
+    }
+
+    /// Return whether withdrawals are currently paused (and the pause has not yet expired).
+    pub fn is_withdrawals_paused(env: Env) -> bool {
+        let paused: bool = env.storage().instance().get(&VaultKey::WithdrawalsPaused).unwrap_or(false);
+        paused && is_pause_active(&env, &VaultKey::WithdrawalsPauseStart)
     }
 
     // ── Storage compaction (#88) ───────────────────────────────────────────────
@@ -2729,10 +3509,13 @@ impl InvestmentVault {
     #[only_owner]
     pub fn compact_storage(env: Env) -> u32 {
         require_current_state(&env);
-        let registry_addr: Address = env.storage().instance().get(&VaultKey::Registry).unwrap();
+        let registry_addr: Address = storage::read_registry(&env);
         let registry = registry_interface::Client::new(&env, &registry_addr);
         let total = registry.total_projects();
 
+        if total > MAX_COMPACT_STORAGE_PROJECTS {
+            panic_with_error!(&env, VaultError::CompactStorageLimitExceeded);
+        }
         let mut removed: u32 = 0;
         for id in 1..=total {
             let key = VaultKey::ProjectInvestment(id);
@@ -2747,10 +3530,10 @@ impl InvestmentVault {
         removed
     }
 
-    #[only_owner]
-    pub fn upgrade(env: Env, new_wasm_hash: soroban_sdk::BytesN<32>) {
+    /// Upgrade requires multisig approval when enabled (#708)
+    pub fn upgrade(env: Env, new_wasm_hash: soroban_sdk::BytesN<32>, approvals: Vec<Address>) {
+        require_admin_approval(&env, approvals);
         env.deployer().update_current_contract_wasm(new_wasm_hash);
-        // events::upgraded(&env) could be called here if needed
     }
 }
 #[contractimpl(contracttrait)]
@@ -2759,23 +3542,25 @@ impl FungibleToken for InvestmentVault {
 
     fn transfer(e: &Env, from: Address, to: MuxedAddress, amount: i128) {
         require_current_state(e);
-        // Soroban has no zero address; the vault's own address is the closest
-        // equivalent — shares sent here can never be recovered (#118).
-        if to.address() == e.current_contract_address() {
-            panic_with_error!(e, VaultError::TransferToVaultBlocked);
-        }
-        // Block share transfers while a funding round is active to prevent
-        // vault-accounting manipulation during project funding (#38).
-        let round_active: bool = e
-            .storage()
-            .instance()
-            .get(&VaultKey::FundingRoundActive)
-            .unwrap_or(false);
-        if round_active {
-            panic_with_error!(e, VaultError::FundingRoundActive);
-        }
+        check_transfer_restrictions(e, &to.address());
+        // #737 — checkpoint both sides' YieldDebt before the balance change
+        // so the same yield cannot be claimed twice by moving shares to a
+        // fresh address.
+        settle_yield_debt_transfer(e, &from, &to.address());
         Base::transfer(e, &from, &to, amount);
-        lock_deposit(e, &to.address());
+        // #740 — Do NOT call lock_deposit on the recipient. Resetting the
+        // lock on incoming transfers lets anyone block a holder's withdrawals
+        // indefinitely by sending dust. The lock is only set on the account's
+        // own deposits (see `deposit`).
+    }
+
+    // #739 — transfer_from must apply the same restrictions as transfer.
+    fn transfer_from(e: &Env, spender: Address, from: Address, to: Address, amount: i128) {
+        require_current_state(e);
+        check_transfer_restrictions(e, &to);
+        settle_yield_debt_transfer(e, &from, &to);
+        Base::transfer_from(e, &spender, &from, &to, amount);
+        // #740 — No lock_deposit on recipient (see transfer).
     }
 }
 

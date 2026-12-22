@@ -29,7 +29,34 @@ check-event-field-types:
 test-gas-budget-check:
 	python3 -m unittest discover -s scripts/tests
 
-deploy-testnet: test build
+check-notification-service:
+	@echo "Building notification service..."
+	@cargo build -p notification-service --quiet 2>&1 || (echo "FAILED: notification-service build"; exit 1)
+
+check-security:
+	@echo "Running cargo audit..."
+	@cargo audit 2>&1 || (echo "FAILED: cargo audit found vulnerabilities"; exit 1)
+
+check-abi:
+	@echo "Checking ABI consistency..."
+	@cargo run --bin generate-abi --quiet 2>/dev/null || true
+	@if git diff --quiet abi/ 2>/dev/null; then \
+	  echo "  ABI files are up to date"; \
+	else \
+	  echo "FAILED: ABI files differ — run 'cargo run --bin generate-abi' and commit abi/*.json"; \
+	  git diff --stat abi/; \
+	  exit 1; \
+	fi
+
+check-docs:
+	@echo "Checking interface docs..."
+	@cargo doc --no-deps --quiet 2>&1 || (echo "FAILED: cargo doc failed"; exit 1)
+
+deploy-testnet: test build check-abi check-notification-service check-security check-docs
+	@echo ""
+	@echo "NOTE: For production deploys, use the GitHub Actions Deploy workflow."
+	@echo "      It is the authoritative gate and runs all six CI jobs in order."
+	@echo ""
 	@echo "Checking WASM sizes (budget: 131072 bytes)..."
 	@FAILED=0; \
 	for f in target/wasm32v1-none/release/*.wasm; do \

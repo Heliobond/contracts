@@ -38,16 +38,29 @@ export USDC_SAC_ADDRESS=C...
 
 ## Build And Test
 
-Run the same pre-deploy checks used by CI:
+**Use the GitHub Actions `Deploy` workflow** — it is the single authoritative gate.
+Running it via `workflow_dispatch` on a branch executes every check in the right order and blocks deployment if any fails.
 
-```bash
-cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-stellar contract build
-cargo test --all --quiet
-cargo test --all --quiet cost_estimate -- --nocapture 2>&1 | tee gas-profile.txt
-python3 scripts/check_gas_budgets.py gas-budgets.json gas-profile.txt gas-report.md
-```
+The workflow runs these jobs (in dependency order):
+
+| Job | What it checks |
+|-----|----------------|
+| `test` | `cargo fmt`, `cargo clippy`, `cargo test`, gas-budget comparison |
+| `notification-service` | notification service builds without errors |
+| `security` | `cargo audit` — no known vulnerable crate versions |
+| `dependency-review` | licence / supply-chain review on changed deps |
+| `abi-check` | generated ABI JSON matches committed `abi/*.json` |
+| `docs` | `cargo doc --no-deps` succeeds; interface docs are up to date |
+
+All six must pass before the `deploy` job is allowed to run.
+
+**Manual pre-flight (local only, before triggering the workflow)**
+
+These steps cannot be automated by the workflow and must be done by the operator:
+
+1. Confirm the deployer account is funded on the target network.
+2. Verify `ADMIN_ADDRESS`, `WHITELISTER_ADDRESS`, and `USDC_SAC_ADDRESS` are correct for the target network.
+3. For mainnet: verify contract IDs in `deploy/testnet.json` are **not** reused; mainnet IDs are tracked separately.
 
 The build produces:
 

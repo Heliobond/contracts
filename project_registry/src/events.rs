@@ -397,3 +397,52 @@ pub fn ownership_transferred(env: &Env, old_owner: &Address, new_owner: &Address
     }
     .publish(env);
 }
+
+/// Emitted when `set_accepted_collateral` adds or removes a token from the
+/// collateral allowlist (#1126). `accepted = true` means the token was added;
+/// `false` means it was removed (new deposits for it are blocked).
+#[contractevent]
+pub struct AcceptedCollateralSet {
+    pub token: Address,
+    pub accepted: bool,
+}
+
+pub fn accepted_collateral_set(env: &Env, token: &Address, accepted: bool) {
+    AcceptedCollateralSet { token: token.clone(), accepted }.publish(env);
+/// Emitted when the admin sets or clears the Oracle address (#748 / #944).
+#[contractevent]
+pub struct OracleSet {
+    /// The new oracle address, or `None` when the oracle is cleared.
+    pub oracle: Option<Address>,
+}
+
+pub fn oracle_set(env: &Env, oracle: &Option<Address>) {
+    OracleSet { oracle: oracle.clone() }.publish(env);
+}
+
+/// Emitted when the owner recovers collateral that became orphaned after the
+/// project record was deleted without first clearing the balance (#898).
+#[contractevent]
+pub struct OrphanedCollateralSwept {
+    #[topic]
+    pub project_id: u32,
+    pub token: Address,
+    pub recipient: Address,
+    pub amount: i128,
+}
+
+pub fn orphaned_collateral_swept(
+    env: &Env,
+    project_id: u32,
+    token: &Address,
+    recipient: &Address,
+    amount: i128,
+) {
+    OrphanedCollateralSwept {
+        project_id,
+        token: token.clone(),
+        recipient: recipient.clone(),
+        amount,
+    }
+    .publish(env);
+}

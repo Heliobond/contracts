@@ -1,4 +1,4 @@
-use crate::types::{DataKey, ProjectData, Proposal};
+use crate::types::{DataKey, ProjectData, Proposal, TimelockEntry, WhitelistEntry};
 use soroban_sdk::{Address, Env, IntoVal, Val};
 
 /// Minimum remaining TTL in ledgers before extending persistent storage rent (#388).
@@ -33,9 +33,7 @@ pub fn read_proposal(env: &Env, id: u32) -> Option<Proposal> {
 }
 
 pub fn write_proposal(env: &Env, id: u32, proposal: &Proposal) {
-    env.storage()
-        .persistent()
-        .set(&DataKey::Proposal(id), proposal);
+    write_persistent(env, &DataKey::Proposal(id), proposal);
 }
 
 pub fn read_whitelist(env: &Env, account: Address) -> bool {
@@ -45,8 +43,54 @@ pub fn read_whitelist(env: &Env, account: Address) -> bool {
         .unwrap_or(false)
 }
 
-pub fn write_whitelist(env: &Env, account: Address, status: bool) {
+/// Read whitelist entry with expiry (#752).
+pub fn read_whitelist_entry(env: &Env, account: Address) -> Option<WhitelistEntry> {
     env.storage()
         .persistent()
-        .set(&DataKey::Whitelist(account), &status);
+        .get(&DataKey::WhitelistExpiry(account))
+}
+
+/// Write whitelist entry with expiry (#752).
+pub fn write_whitelist_entry(env: &Env, account: Address, entry: &WhitelistEntry) {
+    write_persistent(env, &DataKey::WhitelistExpiry(account.clone()), entry);
+    // Also update the legacy bool key for backward compatibility
+    env.storage()
+        .persistent()
+        .set(&DataKey::Whitelist(account), &entry.status);
+}
+
+// ── Timelock storage (#749) ──────────────────────────────────────────────
+
+/// Read a timelock entry by ID.
+pub fn read_timelock(env: &Env, id: u32) -> Option<TimelockEntry> {
+    env.storage()
+        .instance()
+        .get(&DataKey::TimelockQueue)
+        .and_then(|q: soroban_sdk::Map<u32, TimelockEntry>| q.get(id))
+}
+
+/// Write/update a timelock entry.
+pub fn write_timelock(env: &Env, id: u32, entry: &TimelockEntry) {
+    let mut queue: soroban_sdk::Map<u32, TimelockEntry> = env
+        .storage()
+        .instance()
+        .get(&DataKey::TimelockQueue)
+        .unwrap_or_else(|| soroban_sdk::Map::new(env));
+    queue.set(id, entry.clone());
+    env.storage()
+        .instance()
+        .set(&DataKey::TimelockQueue, &queue);
+}
+
+/// Get next timelock ID.
+pub fn next_timelock_id(env: &Env) -> u32 {
+    let counter: u32 = env
+        .storage()
+        .instance()
+        .get(&DataKey::TimelockCounter)
+        .unwrap_or(0);
+    env.storage()
+        .instance()
+        .set(&DataKey::TimelockCounter, &(counter + 1));
+    counter + 1
 }
