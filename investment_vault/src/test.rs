@@ -4465,3 +4465,111 @@ fn test_queued_withdrawal_liability_and_claim_keep_price_fair() {
     let price_after = s.vault_client.convert_to_assets(&1_0000000i128);
     assert!((price_after - price_mid).abs() <= 1);
 }
+
+// ── Per-project investment cap tests (issue #321) ─────────────────────────────
+
+/// Helper: register a whitelisted project and return its id.
+fn create_whitelisted_project(s: &TestSetup, creator: &Address, uri: &str) -> u32 {
+    let registry_client = registry_contract::Client::new(&s.env, &s.registry);
+    registry_client.set_whitelist(creator, &true, &0u64);
+    registry_client.create_project(
+        creator,
+        &String::from_str(&s.env, uri),
+        &0u64,
+        &test_metadata_hash(&s.env),
+    )
+}
+
+#[test]
+fn test_fund_project_exactly_at_cap_succeeds() {
+    let s = setup();
+    let investor = Address::generate(&s.env);
+    let creator = Address::generate(&s.env);
+
+    // Set a small cap so we don't need 5 M USDC in test.
+    let cap = 500_0000000i128; // 500 USDC
+    s.vault_client.set_max_investment_per_project(&cap);
+
+    // Deposit enough for the full cap (plus insurance premium buffer).
+    let deposit = 600_0000000i128;
+    mint_usdc(&s.env, &s.usdc_sac, &investor, deposit);
+    s.vault_client.deposit(&investor, &deposit, &0i128, &u64::MAX);
+
+    let project_id = create_whitelisted_project(&s, &creator, "ipfs://QmCapExact");
+
+    // investment_capacity starts at the full cap.
+    assert_eq!(s.vault_client.investment_capacity(&project_id), cap);
+
+    // Funding exactly at the cap must succeed.
+    s.vault_client.fund_project(&project_id, &cap);
+
+    // Remaining capacity is now 0.
+    assert_eq!(s.vault_client.investment_capacity(&project_id), 0);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #43)")]
+fn test_fund_project_one_stroop_over_cap_panics() {
+    let s = setup();
+    let investor = Address::generate(&s.env);
+    let creator = Address::generate(&s.env);
+
+    let cap = 500_0000000i128;
+    s.vault_client.set_max_investment_per_project(&cap);
+
+    let deposit = 700_0000000i128;
+    mint_usdc(&s.env, &s.usdc_sac, &investor, deposit);
+    s.vault_client.deposit(&investor, &deposit, &0i128, &u64::MAX);
+
+    let project_id = create_whitelisted_project(&s, &creator, "ipfs://QmCapOver");
+
+    // One stroop over the cap must panic with InvestmentCapExceeded (#43).
+    s.vault_client.fund_project(&project_id, &(cap + 1));
+}
+
+#[test]
+fn test_investment_capacity_updates_incrementally() {
+    let s = setup();
+    let investor = Address::generate(&s.env);
+    let creator = Address::generate(&s.env);
+
+    let cap = 300_0000000i128;
+    s.vault_client.set_max_investment_per_project(&cap);
+
+    let deposit = 400_0000000i128;
+    mint_usdc(&s.env, &s.usdc_sac, &investor, deposit);
+    s.vault_client.deposit(&investor, &deposit, &0i128, &u64::MAX);
+
+    let project_id = create_whitelisted_project(&s, &creator, "ipfs://QmCapIncremental");
+
+    let initial = s.vault_client.investment_capacity(&project_id);
+    assert_eq!(initial, cap);
+
+    // Fund half the cap.
+    let first = 100_0000000i128;
+    s.vault_client.fund_project(&project_id, &first);
+    assert_eq!(s.vault_client.investment_capacity(&project_id), cap - first);
+
+    // Fund the second half.
+    let second = 200_0000000i128;
+    s.vault_client.fund_project(&project_id, &second);
+    assert_eq!(s.vault_client.investment_capacity(&project_id), 0);
+}
+
+#[test]
+fn test_set_max_investment_per_project_zero_restores_default() {
+    let s = setup();
+    let creator = Address::generate(&s.env);
+
+    // Apply a small custom cap.
+    let custom_cap = 100_0000000i128;
+    s.vault_client.set_max_investment_per_project(&custom_cap);
+
+    let project_id = create_whitelisted_project(&s, &creator, "ipfs://QmCapRestore");
+    assert_eq!(s.vault_client.investment_capacity(&project_id), custom_cap);
+
+    // Passing 0 must restore the compile-time default (5 M USDC = 5_000_000 * 10_000_000).
+    s.vault_client.set_max_investment_per_project(&0i128);
+    let default_cap: i128 = 5_000_000 * 10_000_000;
+    assert_eq!(s.vault_client.investment_capacity(&project_id), default_cap);
+}
