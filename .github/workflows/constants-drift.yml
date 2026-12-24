@@ -19,7 +19,7 @@ jobs:
     name: Verify lib.rs constants match INTERFACE.md
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Check constants for drift (#1128)
         run: python3 scripts/check_constants.py
